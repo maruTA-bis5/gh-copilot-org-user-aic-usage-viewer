@@ -19,6 +19,7 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.YearMonth;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.List;
@@ -26,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -542,6 +544,72 @@ class CopilotUsageServiceTest {
         assertThatThrownBy(() -> service.findUsage("octocat", ym.toString()))
                 .isSameAs(failure);
         assertThat(billingInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void findUsage_dropsIncludedCreditsWhenUtcMonthChangesBeforeCompletion() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+        MonthlyUsageReport usage = new MonthlyUsageReport(
+                TEST_ORG, "octocat", ym, buildReport("octocat", ym).getDailyUsages(), Instant.EPOCH,
+                null, false, BigDecimal.valueOf(1000), BigDecimal.valueOf(200), false, false, true);
+
+        when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
+                .thenReturn(usage);
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return Optional.of(new CopilotBillingInfo(2, "business"));
+                });
+        when(apiRepository.findCopilotSeatAssignmentDate(TEST_ORG, "octocat"))
+                .thenReturn(Optional.of(ym.atDay(1)));
+
+        MonthlyUsageReport result = service.findUsage("octocat", ym.toString());
+
+        assertThat(result.getIncludedCredits()).isNull();
+        assertThat(result.isIncludedCreditsUnavailable()).isFalse();
+        assertThat(result.getTotalGrossQuantity()).isEqualTo(100);
+        assertThat(result.getUserBudgetCapacityCredits()).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void findUsage_dropsUnavailableBillingFlagWhenUtcMonthChangesBeforeCompletion() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+
+        when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
+                .thenReturn(buildReport("octocat", ym));
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return Optional.empty();
+                });
+
+        MonthlyUsageReport result = service.findUsage("octocat", ym.toString());
+
+        assertThat(result.getIncludedCredits()).isNull();
+        assertThat(result.isIncludedCreditsUnavailable()).isFalse();
+    }
+
+    private static Clock mutableUtcClock(AtomicReference<Instant> instantRef) {
+        return new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return instantRef.get();
+            }
+        };
     }
 
     private static OrgCreditPoolOverview emptyOverview(YearMonth ym) {

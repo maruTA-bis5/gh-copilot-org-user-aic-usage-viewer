@@ -93,9 +93,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
     ExecutorService executorServiceOverride;
 
     @Inject
-    @ConfigProperty(name = GitHubApiConcurrencyConfig.MAX_CONCURRENCY_PROPERTY,
-                    defaultValue = "6")
-    String maxConcurrencyConfig;
+    @ConfigProperty(name = GitHubApiConcurrencyConfig.MAX_CONCURRENCY_PROPERTY)
+    Optional<String> maxConcurrencyConfig = Optional.empty();
 
     Clock clock = Clock.systemUTC();
 
@@ -107,7 +106,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
     }
 
     int resolveMaxConcurrency() {
-        return GitHubApiConcurrencyConfig.resolveMaxConcurrency(maxConcurrencyConfig);
+        String raw = maxConcurrencyConfig == null ? null : maxConcurrencyConfig.orElse(null);
+        return GitHubApiConcurrencyConfig.resolveMaxConcurrency(raw);
     }
 
     private Semaphore requestSemaphore() {
@@ -148,8 +148,18 @@ public class GitHubApiUsageRepository implements UsageRepository {
                             fetchDailyUsageTask(org, login, targetDate)));
                 }
                 if (isCurrentMonth) {
-                    futures.add(completionService.submit(() -> new UsageTaskResult(
-                            TaskKind.BUDGET, null, List.of(), lookupUserBudgetSafely(org, login))));
+                    futures.add(completionService.submit(() -> {
+                        if (!YearMonth.now(clock.withZone(ZoneOffset.UTC)).equals(yearMonth)) {
+                            return new UsageTaskResult(
+                                    TaskKind.BUDGET, null, List.of(), BudgetLookupResult.none());
+                        }
+                        BudgetLookupResult budget = lookupUserBudgetSafely(org, login);
+                        if (!YearMonth.now(clock.withZone(ZoneOffset.UTC)).equals(yearMonth)) {
+                            return new UsageTaskResult(
+                                    TaskKind.BUDGET, null, List.of(), BudgetLookupResult.none());
+                        }
+                        return new UsageTaskResult(TaskKind.BUDGET, null, List.of(), budget);
+                    }));
                 }
 
                 for (int completed = 0; completed < futures.size(); completed++) {
@@ -198,6 +208,9 @@ public class GitHubApiUsageRepository implements UsageRepository {
             LOG.errorf("GitHub API failed for %s/%s %s after retries. HTTP %d: %s",
                     org, login, date, status, summary);
             throw new GitHubApiException(status, summary, ex);
+        } catch (ProcessingException ex) {
+            LOG.errorf("GitHub API request failed for %s/%s %s", org, login, date);
+            throw new GitHubApiException(500, "GitHub API request failed.", ex);
         }
         return new UsageTaskResult(TaskKind.DAY, date, mapItems(response), null);
     }
@@ -250,8 +263,11 @@ public class GitHubApiUsageRepository implements UsageRepository {
         if (configured != null) {
             return work.apply(configured);
         }
-        try (ExecutorService fallback = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService fallback = Executors.newVirtualThreadPerTaskExecutor();
+        try {
             return work.apply(fallback);
+        } finally {
+            fallback.shutdownNow();
         }
     }
 

@@ -145,6 +145,16 @@ public class CopilotUsageService {
                 }
             }
 
+            if (!ym.equals(currentYearMonth())) {
+                return new MonthlyUsageReport(usageReport.getOrg(), usageReport.getLogin(), usageReport.getYearMonth(),
+                        usageReport.getDailyUsages(), usageReport.getFetchedAt(),
+                        null, false,
+                        usageReport.getUserBudgetCapacityCredits(),
+                        usageReport.getUserBudgetConsumedCredits(),
+                        usageReport.isUniversalBudget(),
+                        usageReport.isUserBudgetLookupUnavailable(),
+                        usageReport.isPreventFurtherUserBudgetUsage());
+            }
             if (includedCredits.isEmpty()) {
                 LOG.warnf("Copilot billing information is unavailable; "
                                 + "seat included credits cannot be determined: org=%s, user=%s, yearMonth=%s",
@@ -179,8 +189,11 @@ public class CopilotUsageService {
         if (configured != null) {
             return work.apply(configured);
         }
-        try (ExecutorService fallback = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService fallback = Executors.newVirtualThreadPerTaskExecutor();
+        try {
             return work.apply(fallback);
+        } finally {
+            fallback.shutdownNow();
         }
     }
 

@@ -30,13 +30,17 @@ import java.time.ZoneOffset;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Collections;
+import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -657,7 +661,7 @@ class GitHubApiUsageRepositoryTest {
     @Test
     void findByOrgAndUserAndMonth_runsInParallelAndRespectsMaxConcurrency() {
         repository.clock = Clock.fixed(Instant.parse("2026-12-10T00:00:00Z"), ZoneOffset.UTC);
-        repository.maxConcurrencyConfig = "3";
+        repository.maxConcurrencyConfig = Optional.of("3");
         repository.initConcurrency();
 
         AtomicInteger inFlight = new AtomicInteger();
@@ -703,7 +707,7 @@ class GitHubApiUsageRepositoryTest {
     @Test
     void findByOrgAndUserAndMonth_sortsDailyUsagesAscendingRegardlessOfCompletionOrder() {
         repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
-        repository.maxConcurrencyConfig = "6";
+        repository.maxConcurrencyConfig = Optional.of("6");
         repository.initConcurrency();
 
         CountDownLatch day3Done = new CountDownLatch(1);
@@ -741,55 +745,231 @@ class GitHubApiUsageRepositoryTest {
     @Test
     void findByOrgAndUserAndMonth_cancelsRemainingTasksOnMandatoryError() throws InterruptedException {
         repository.clock = Clock.fixed(Instant.parse("2026-12-05T00:00:00Z"), ZoneOffset.UTC);
-        repository.maxConcurrencyConfig = "6";
+        repository.maxConcurrencyConfig = Optional.of("6");
         repository.initConcurrency();
 
         WebApplicationException forbidden = webAppException(403);
-        CountDownLatch otherStarted = new CountDownLatch(1);
-        CountDownLatch interrupted = new CountDownLatch(1);
+        CountDownLatch interruptibleStarted = new CountDownLatch(1);
+        CountDownLatch ignoringStarted = new CountDownLatch(1);
+        CountDownLatch interruptibleCancelled = new CountDownLatch(1);
+        CountDownLatch releaseIgnoredSibling = new CountDownLatch(1);
 
         when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), eq("alice")))
                 .thenAnswer(inv -> {
                     int day = inv.getArgument(3);
                     if (day == 1) {
-                        if (!otherStarted.await(5, TimeUnit.SECONDS)) {
-                            throw new IllegalStateException("Timed out waiting for peer task to start");
+                        if (!interruptibleStarted.await(5, TimeUnit.SECONDS)
+                                || !ignoringStarted.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Timed out waiting for sibling tasks to start");
                         }
                         throw forbidden;
                     }
-                    otherStarted.countDown();
+                    if (day == 2) {
+                        interruptibleStarted.countDown();
+                        try {
+                            new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ex) {
+                            interruptibleCancelled.countDown();
+                            Thread.currentThread().interrupt();
+                        }
+                        return new AiCreditUsageResponse();
+                    }
+                    if (day == 3) {
+                        ignoringStarted.countDown();
+                        // Deliberately ignore interrupts until the test releases this task in finally.
+                        long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                        while (releaseIgnoredSibling.getCount() > 0) {
+                            long remainingNs = deadlineNs - System.nanoTime();
+                            if (remainingNs <= 0) {
+                                break;
+                            }
+                            try {
+                                releaseIgnoredSibling.await(remainingNs, TimeUnit.NANOSECONDS);
+                            } catch (InterruptedException ignored) {
+                                // Intentionally ignore to verify fail-fast does not block on shutdown.
+                            }
+                        }
+                        return new AiCreditUsageResponse();
+                    }
                     try {
                         new CountDownLatch(1).await(10, TimeUnit.SECONDS);
                     } catch (InterruptedException ex) {
-                        interrupted.countDown();
                         Thread.currentThread().interrupt();
                     }
                     return new AiCreditUsageResponse();
                 });
-        when(billingClient.getBudgets("org", 100, 1, "user", "alice"))
+        lenient().when(billingClient.getBudgets("org", 100, 1, "user", "alice"))
                 .thenAnswer(inv -> {
-                    otherStarted.countDown();
                     try {
                         new CountDownLatch(1).await(10, TimeUnit.SECONDS);
                     } catch (InterruptedException ex) {
-                        interrupted.countDown();
                         Thread.currentThread().interrupt();
                     }
                     return buildBudgetsResponse();
                 });
 
+        try {
+            long startNs = System.nanoTime();
+            assertThatThrownBy(() -> repository.findByOrgAndUserAndMonth("org", "alice", YearMonth.of(2026, 12)))
+                    .isInstanceOf(GitHubApiException.class)
+                    .extracting(e -> ((GitHubApiException) e).getHttpStatus())
+                    .isEqualTo(403);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+            assertThat(elapsedMs).isLessThan(2_000L);
+            assertThat(interruptibleCancelled.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            releaseIgnoredSibling.countDown();
+        }
+    }
+
+    @Test
+    void findByOrgAndUserAndMonth_outerThreadInterruptCancelsDayBudgetAndPermitWaitingTasks()
+            throws InterruptedException {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
+        repository.maxConcurrencyConfig = Optional.of("2");
+        repository.initConcurrency();
+
+        CountDownLatch twoActive = new CountDownLatch(2);
+        CountDownLatch twoInterrupted = new CountDownLatch(2);
+        AtomicReference<Throwable> outerError = new AtomicReference<>();
+        AtomicBoolean outerInterruptedFlag = new AtomicBoolean(false);
+
+        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        repository.executorServiceOverride = executor;
+        try {
+            when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), eq("alice")))
+                    .thenAnswer(inv -> {
+                        twoActive.countDown();
+                        try {
+                            new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ex) {
+                            twoInterrupted.countDown();
+                            Thread.currentThread().interrupt();
+                        }
+                        return new AiCreditUsageResponse();
+                    });
+            lenient().when(billingClient.getBudgets("org", 100, 1, "user", "alice"))
+                    .thenAnswer(inv -> {
+                        twoActive.countDown();
+                        try {
+                            new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ex) {
+                            twoInterrupted.countDown();
+                            Thread.currentThread().interrupt();
+                        }
+                        return buildBudgetsResponse();
+                    });
+
+            Thread outer = new Thread(() -> {
+                try {
+                    repository.findByOrgAndUserAndMonth("org", "alice", YearMonth.of(2026, 12));
+                } catch (Throwable t) {
+                    outerError.set(t);
+                    outerInterruptedFlag.set(Thread.currentThread().isInterrupted());
+                }
+            });
+            outer.start();
+
+            assertThat(twoActive.await(5, TimeUnit.SECONDS)).isTrue();
+            outer.interrupt();
+            outer.join(5_000L);
+
+            assertThat(outer.isAlive()).isFalse();
+            assertThat(outerError.get()).isInstanceOf(CancellationException.class);
+            assertThat(outerInterruptedFlag.get()).isTrue();
+            assertThat(twoInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Calling shutdown() (not shutdownNow()) proves cancelAll cancelled permit-waiting tasks too.
+            executor.shutdown();
+            assertThat(executor.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            repository.executorServiceOverride = null;
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void findByOrgAndUserAndMonth_dropsBudgetWhenUtcMonthChangesDuringLookup() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        repository.clock = mutableUtcClock(nowRef);
+        repository.maxConcurrencyConfig = Optional.of("6");
+        repository.initConcurrency();
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), eq("alice")))
+                .thenReturn(buildResponse(10, 1));
+        when(billingClient.getBudgets("org", 100, 1, "user", "alice"))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return buildBudgetsResponse(userBudget("alice", 10));
+                });
+
+        var report = repository.findByOrgAndUserAndMonth("org", "alice", YearMonth.of(2026, 12));
+
+        assertThat(report.getDailyUsages()).hasSize(31);
+        assertThat(report.isUserBudgetSet()).isFalse();
+        assertThat(report.isUserBudgetLookupUnavailable()).isFalse();
+    }
+
+    @Test
+    void findByOrgAndUserAndMonth_skipsBudgetWhenUtcMonthChangesBeforeLookup() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        repository.clock = mutableUtcClock(nowRef);
+        repository.maxConcurrencyConfig = Optional.of("1");
+        repository.initConcurrency();
+
+        // Single-threaded FIFO executor guarantees day 1 flips the clock before budget starts.
+        ExecutorService singleThread = Executors.newSingleThreadExecutor();
+        repository.executorServiceOverride = singleThread;
+        try {
+            when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), eq("alice")))
+                    .thenAnswer(inv -> {
+                        nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                        return buildResponse(10, 1);
+                    });
+
+            var report = repository.findByOrgAndUserAndMonth("org", "alice", YearMonth.of(2026, 12));
+
+            assertThat(report.getDailyUsages()).hasSize(31);
+            assertThat(report.isUserBudgetSet()).isFalse();
+            assertThat(report.isUserBudgetLookupUnavailable()).isFalse();
+            verify(billingClient, never()).getBudgets(anyString(), anyInt(), anyInt(), any(), any());
+        } finally {
+            repository.executorServiceOverride = null;
+            singleThread.shutdownNow();
+        }
+    }
+
+    @Test
+    void findByOrgAndUserAndMonth_wrapsProcessingExceptionAsGitHubApiException() {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
+        repository.maxConcurrencyConfig = Optional.of("6");
+        repository.initConcurrency();
+
+        ProcessingException failure = new ProcessingException("connection reset");
+        lenient().when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), eq("alice")))
+                .thenReturn(new AiCreditUsageResponse());
+        when(billingClient.getAiCreditUsage("org", 2026, 12, 1, "alice"))
+                .thenThrow(failure);
+        lenient().when(billingClient.getBudgets("org", 100, 1, "user", "alice"))
+                .thenReturn(buildBudgetsResponse());
+        lenient().when(billingClient.getBudgets("org", 100, 1, "multi_user_customer", "alice"))
+                .thenReturn(buildBudgetsResponse());
+
         assertThatThrownBy(() -> repository.findByOrgAndUserAndMonth("org", "alice", YearMonth.of(2026, 12)))
                 .isInstanceOf(GitHubApiException.class)
-                .extracting(e -> ((GitHubApiException) e).getHttpStatus())
-                .isEqualTo(403);
-
-        assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+                .satisfies(ex -> {
+                    GitHubApiException apiEx = (GitHubApiException) ex;
+                    assertThat(apiEx.getHttpStatus()).isEqualTo(500);
+                    assertThat(apiEx.getSummary()).isEqualTo("GitHub API request failed.");
+                    assertThat(apiEx.getCause()).isSameAs(failure);
+                });
     }
 
     @Test
     void findByOrgAndUserAndMonth_runsBudgetInParallelAndDoesNotCancelUsageOnFailure() {
         repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
-        repository.maxConcurrencyConfig = "6";
+        repository.maxConcurrencyConfig = Optional.of("6");
         repository.initConcurrency();
 
         WebApplicationException budgetFailure = webAppException(500);
@@ -825,7 +1005,7 @@ class GitHubApiUsageRepositoryTest {
     @Test
     void findByOrgAndUserAndMonth_maxConcurrencyOneDoesNotDeadlockWithMultiPageBudget() {
         repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
-        repository.maxConcurrencyConfig = "1";
+        repository.maxConcurrencyConfig = Optional.of("1");
         repository.initConcurrency();
 
         AtomicInteger inFlight = new AtomicInteger();
@@ -880,10 +1060,37 @@ class GitHubApiUsageRepositoryTest {
     }
 
     @Test
-    void resolveMaxConcurrency_fallsBackToDefaultWhenInvalid() {
-        repository.maxConcurrencyConfig = "0";
+    void resolveMaxConcurrency_fallsBackToDefaultWhenInvalidOrEmpty() {
+        repository.maxConcurrencyConfig = Optional.of("0");
         assertThat(repository.resolveMaxConcurrency())
                 .isEqualTo(GitHubApiConcurrencyConfig.DEFAULT_MAX_CONCURRENCY);
+
+        repository.maxConcurrencyConfig = Optional.of("");
+        assertThat(repository.resolveMaxConcurrency())
+                .isEqualTo(GitHubApiConcurrencyConfig.DEFAULT_MAX_CONCURRENCY);
+
+        repository.maxConcurrencyConfig = Optional.empty();
+        assertThat(repository.resolveMaxConcurrency())
+                .isEqualTo(GitHubApiConcurrencyConfig.DEFAULT_MAX_CONCURRENCY);
+    }
+
+    private static Clock mutableUtcClock(AtomicReference<Instant> instantRef) {
+        return new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return instantRef.get();
+            }
+        };
     }
 
     private static CopilotSeatDto seat(String createdAt) {
