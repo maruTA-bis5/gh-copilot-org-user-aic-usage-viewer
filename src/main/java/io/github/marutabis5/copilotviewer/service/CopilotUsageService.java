@@ -4,18 +4,32 @@ import io.github.marutabis5.copilotviewer.domain.model.CopilotBillingInfo;
 import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.repository.UsageRepository;
+import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiConcurrencyConfig;
 import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository;
+import jakarta.annotation.Resource;
+import jakarta.enterprise.concurrent.ManagedExecutorService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Function;
 
 /**
  * Application service that orchestrates input validation, repository selection,
@@ -44,6 +58,14 @@ public class CopilotUsageService {
     @ConfigProperty(name = "github.org")
     String org;
 
+    @Resource(lookup = GitHubApiConcurrencyConfig.EXECUTOR_JNDI_NAME)
+    ManagedExecutorService managedExecutorService;
+
+    /** Optional executor override for unit tests running outside a Jakarta EE container. */
+    ExecutorService executorServiceOverride;
+
+    Clock clock = Clock.systemUTC();
+
     /**
      * Validates inputs, selects the appropriate repository, fetches usage,
      * and logs structured audit information.
@@ -56,7 +78,8 @@ public class CopilotUsageService {
      */
     public MonthlyUsageReport findUsage(String loginRaw, String yearMonthRaw) {
         String login    = validateLogin(loginRaw);
-        YearMonth ym    = validateYearMonth(yearMonthRaw);
+        YearMonth currentMonth = currentYearMonth();
+        YearMonth ym    = validateYearMonth(yearMonthRaw, currentMonth);
         String orgValue = validateOrg(org);
 
         UsageRepository repository = selectRepository(ym);
@@ -65,31 +88,9 @@ public class CopilotUsageService {
                 orgValue, login, ym);
         long startNs = System.nanoTime();
 
-        MonthlyUsageReport report = repository.findByOrgAndUserAndMonth(orgValue, login, ym);
-
-        if (ym.equals(YearMonth.now(ZoneOffset.UTC))) {
-            Optional<BigDecimal> includedCredits = apiRepository.findCopilotBillingInfo(orgValue)
-                    .map(billingInfo -> {
-                        validatePlanType(billingInfo, ym);
-                        return apiRepository.findCopilotSeatAssignmentDate(orgValue, login)
-                                .map(date -> PoolCapacityCalculator.calculateSeatCredits(
-                                        billingInfo.getPlanType(), date, ym))
-                                .orElse(BigDecimal.ZERO);
-                    });
-            if (includedCredits.isEmpty()) {
-                LOG.warnf("Copilot billing information is unavailable; "
-                                + "seat included credits cannot be determined: org=%s, user=%s, yearMonth=%s",
-                        orgValue, login, ym);
-            }
-            report = new MonthlyUsageReport(report.getOrg(), report.getLogin(), report.getYearMonth(),
-                    report.getDailyUsages(), report.getFetchedAt(),
-                    includedCredits.orElse(null), includedCredits.isEmpty(),
-                    report.getUserBudgetCapacityCredits(),
-                    report.getUserBudgetConsumedCredits(),
-                    report.isUniversalBudget(),
-                    report.isUserBudgetLookupUnavailable(),
-                    report.isPreventFurtherUserBudgetUsage());
-        }
+        MonthlyUsageReport report = ym.equals(currentMonth)
+                ? findCurrentMonthUsageParallel(repository, orgValue, login, ym)
+                : repository.findByOrgAndUserAndMonth(orgValue, login, ym);
 
         long elapsedMs = (System.nanoTime() - startNs) / 1_000_000;
         LOG.infof("Usage query completed: org=%s, user=%s, yearMonth=%s, "
@@ -100,6 +101,91 @@ public class CopilotUsageService {
                 elapsedMs);
 
         return report;
+    }
+
+    private MonthlyUsageReport findCurrentMonthUsageParallel(
+            UsageRepository repository, String orgValue, String login, YearMonth ym) {
+        return executeWithExecutor(executor -> {
+            CompletionService<Object> completionService = new ExecutorCompletionService<>(executor);
+            List<Future<Object>> futures = new ArrayList<>(2);
+            MonthlyUsageReport usageReport = null;
+            Optional<BigDecimal> includedCredits = null;
+            boolean completedNormally = false;
+            try {
+                futures.add(completionService.submit(() ->
+                        repository.findByOrgAndUserAndMonth(orgValue, login, ym)));
+                futures.add(completionService.submit(() ->
+                        fetchIncludedCredits(orgValue, login, ym)));
+
+                for (int completed = 0; completed < futures.size(); completed++) {
+                    Future<Object> finished = completionService.take();
+                    Object value = finished.get();
+                    if (value instanceof MonthlyUsageReport r) {
+                        usageReport = r;
+                    } else {
+                        @SuppressWarnings("unchecked")
+                        Optional<BigDecimal> credits = (Optional<BigDecimal>) value;
+                        includedCredits = credits;
+                    }
+                }
+                completedNormally = true;
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Usage query was interrupted");
+            } catch (ExecutionException ex) {
+                GitHubApiUsageRepository.rethrowUnwrapped(
+                        ex, "Unexpected error while fetching usage data");
+            } finally {
+                if (!completedNormally) {
+                    for (Future<?> future : futures) {
+                        if (!future.isDone()) {
+                            future.cancel(true);
+                        }
+                    }
+                }
+            }
+
+            if (includedCredits.isEmpty()) {
+                LOG.warnf("Copilot billing information is unavailable; "
+                                + "seat included credits cannot be determined: org=%s, user=%s, yearMonth=%s",
+                        orgValue, login, ym);
+            }
+            return new MonthlyUsageReport(usageReport.getOrg(), usageReport.getLogin(), usageReport.getYearMonth(),
+                    usageReport.getDailyUsages(), usageReport.getFetchedAt(),
+                    includedCredits.orElse(null), includedCredits.isEmpty(),
+                    usageReport.getUserBudgetCapacityCredits(),
+                    usageReport.getUserBudgetConsumedCredits(),
+                    usageReport.isUniversalBudget(),
+                    usageReport.isUserBudgetLookupUnavailable(),
+                    usageReport.isPreventFurtherUserBudgetUsage());
+        });
+    }
+
+    private Optional<BigDecimal> fetchIncludedCredits(String orgValue, String login, YearMonth ym) {
+        return apiRepository.findCopilotBillingInfo(orgValue)
+                .map(billingInfo -> {
+                    validatePlanType(billingInfo, ym);
+                    return apiRepository.findCopilotSeatAssignmentDate(orgValue, login)
+                            .map(date -> PoolCapacityCalculator.calculateSeatCredits(
+                                    billingInfo.getPlanType(), date, ym))
+                            .orElse(BigDecimal.ZERO);
+                });
+    }
+
+    private <T> T executeWithExecutor(Function<ExecutorService, T> work) {
+        ExecutorService configured = executorServiceOverride != null
+                ? executorServiceOverride
+                : managedExecutorService;
+        if (configured != null) {
+            return work.apply(configured);
+        }
+        try (ExecutorService fallback = Executors.newVirtualThreadPerTaskExecutor()) {
+            return work.apply(fallback);
+        }
+    }
+
+    private YearMonth currentYearMonth() {
+        return YearMonth.now(clock.withZone(ZoneOffset.UTC));
     }
 
     /**
@@ -196,6 +282,10 @@ public class CopilotUsageService {
     }
 
     static YearMonth validateYearMonth(String raw) {
+        return validateYearMonth(raw, YearMonth.now(ZoneOffset.UTC));
+    }
+
+    static YearMonth validateYearMonth(String raw, YearMonth currentMonth) {
         if (raw == null || raw.isBlank()) {
             throw new ValidationException("Year-month must not be empty.");
         }
@@ -206,7 +296,6 @@ public class CopilotUsageService {
             throw new ValidationException(
                     "Year-month must be in YYYY-MM format (e.g. 2025-06).");
         }
-        YearMonth currentMonth = YearMonth.now(ZoneOffset.UTC);
         if (ym.isAfter(currentMonth)) {
             throw new ValidationException(
                     "Future months are not allowed. "

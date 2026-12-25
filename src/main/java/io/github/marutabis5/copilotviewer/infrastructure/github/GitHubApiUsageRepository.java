@@ -14,15 +14,20 @@ import io.github.marutabis5.copilotviewer.infrastructure.github.dto.CopilotSeatD
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.CopilotSeatsResponse;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.UsageItemDto;
 import io.github.marutabis5.copilotviewer.service.GitHubApiException;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.Resource;
+import jakarta.enterprise.concurrent.ManagedExecutorService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.WebApplicationException;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.eclipse.microprofile.faulttolerance.Retry;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.jboss.logging.Logger;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
@@ -31,8 +36,19 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -40,7 +56,9 @@ import java.util.function.Supplier;
  * {@code GET /organizations/{org}/settings/billing/ai_credit/usage}.
  *
  * <p>Because the API does not support a date range in a single call, one
- * request is made per calendar day in the requested month.
+ * request is made per calendar day in the requested month (capped at today UTC
+ * for the current month). Leaf requests execute concurrently on virtual threads
+ * bounded by a {@link Semaphore} sized to {@code github.api.maxConcurrency}.
  * Each request is retried up to <em>2</em> times with a 1-second delay
  * on HTTP 429 or 5xx responses using MicroProfile Fault Tolerance {@link Retry}.</p>
  */
@@ -68,79 +86,239 @@ public class GitHubApiUsageRepository implements UsageRepository {
     @Inject
     GitHubApiUsageRepository self;
 
+    @Resource(lookup = GitHubApiConcurrencyConfig.EXECUTOR_JNDI_NAME)
+    ManagedExecutorService managedExecutorService;
+
+    /** Optional executor override for unit tests running outside a Jakarta EE container. */
+    ExecutorService executorServiceOverride;
+
+    @Inject
+    @ConfigProperty(name = GitHubApiConcurrencyConfig.MAX_CONCURRENCY_PROPERTY,
+                    defaultValue = "6")
+    String maxConcurrencyConfig;
+
+    Clock clock = Clock.systemUTC();
+
+    private volatile Semaphore requestSemaphore;
+
+    @PostConstruct
+    void initConcurrency() {
+        this.requestSemaphore = new Semaphore(resolveMaxConcurrency(), true);
+    }
+
+    int resolveMaxConcurrency() {
+        return GitHubApiConcurrencyConfig.resolveMaxConcurrency(maxConcurrencyConfig);
+    }
+
+    private Semaphore requestSemaphore() {
+        Semaphore current = requestSemaphore;
+        if (current == null) {
+            synchronized (this) {
+                current = requestSemaphore;
+                if (current == null) {
+                    current = new Semaphore(resolveMaxConcurrency(), true);
+                    requestSemaphore = current;
+                }
+            }
+        }
+        return current;
+    }
+
     @Override
     public MonthlyUsageReport findByOrgAndUserAndMonth(String org,
                                                        String login,
                                                        YearMonth yearMonth) {
+        LocalDate todayUtc = LocalDate.now(clock.withZone(ZoneOffset.UTC));
+        YearMonth currentMonthUtc = YearMonth.from(todayUtc);
+        boolean isCurrentMonth = yearMonth.equals(currentMonthUtc);
         LocalDate firstDay = yearMonth.atDay(1);
-        LocalDate lastDay  = yearMonth.atEndOfMonth();
+        LocalDate lastDay = isCurrentMonth ? todayUtc : yearMonth.atEndOfMonth();
 
-        List<DailyUsage> dailyUsages = new ArrayList<>();
-
-        for (LocalDate date = firstDay; !date.isAfter(lastDay); date = date.plusDays(1)) {
-            AiCreditUsageResponse response;
+        return executeWithExecutor(executor -> {
+            CompletionService<UsageTaskResult> completionService =
+                    new ExecutorCompletionService<>(executor);
+            List<Future<UsageTaskResult>> futures = new ArrayList<>();
+            List<DailyUsage> dailyUsages = new ArrayList<>();
+            BudgetLookupResult budgetResult = BudgetLookupResult.none();
+            boolean completedNormally = false;
             try {
-                response = self.fetchDayWithRetry(
-                        org, login, date.getYear(), date.getMonthValue(), date.getDayOfMonth());
-            } catch (WebApplicationException ex) {
-                // Retries exhausted – convert to a safe exception with no token exposure.
-                int status = ex.getResponse().getStatus();
-                String summary = buildSafeSummary(status);
-                LOG.errorf("GitHub API failed for %s/%s %s after retries. HTTP %d: %s",
-                        org, login, date, status, summary);
-                throw new GitHubApiException(status, summary, ex);
+                for (LocalDate date = firstDay; !date.isAfter(lastDay); date = date.plusDays(1)) {
+                    LocalDate targetDate = date;
+                    futures.add(completionService.submit(() ->
+                            fetchDailyUsageTask(org, login, targetDate)));
+                }
+                if (isCurrentMonth) {
+                    futures.add(completionService.submit(() -> new UsageTaskResult(
+                            TaskKind.BUDGET, null, List.of(), lookupUserBudgetSafely(org, login))));
+                }
+
+                for (int completed = 0; completed < futures.size(); completed++) {
+                    Future<UsageTaskResult> finished = completionService.take();
+                    UsageTaskResult result = finished.get();
+                    if (result.kind() == TaskKind.DAY) {
+                        if (!result.items().isEmpty()) {
+                            dailyUsages.add(new DailyUsage(result.date(), result.items()));
+                        }
+                    } else {
+                        budgetResult = result.budget();
+                    }
+                }
+                completedNormally = true;
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("GitHub API usage lookup was interrupted");
+            } catch (ExecutionException ex) {
+                rethrowUnwrapped(ex, "Unexpected error while fetching GitHub usage data");
+            } finally {
+                if (!completedNormally) {
+                    cancelAll(futures);
+                }
             }
 
-            List<UsageItem> items = mapItems(response);
-            if (!items.isEmpty()) {
-                dailyUsages.add(new DailyUsage(date, items));
-            }
+            dailyUsages.sort(Comparator.comparing(DailyUsage::getDate));
+            return new MonthlyUsageReport(org, login, yearMonth, dailyUsages, Instant.now(clock),
+                    null, false,
+                    budgetResult.capacityCredits(),
+                    budgetResult.consumedCredits(),
+                    budgetResult.universalBudget(),
+                    budgetResult.unavailable(),
+                    budgetResult.preventFurtherUsage());
+        });
+    }
+
+    private UsageTaskResult fetchDailyUsageTask(String org, String login, LocalDate date) {
+        AiCreditUsageResponse response;
+        try {
+            response = executeWithPermit(() -> self.fetchDayWithRetry(
+                    org, login, date.getYear(), date.getMonthValue(), date.getDayOfMonth()));
+        } catch (WebApplicationException ex) {
+            // Retries exhausted – convert to a safe exception with no token exposure.
+            int status = ex.getResponse().getStatus();
+            String summary = buildSafeSummary(status);
+            LOG.errorf("GitHub API failed for %s/%s %s after retries. HTTP %d: %s",
+                    org, login, date, status, summary);
+            throw new GitHubApiException(status, summary, ex);
         }
+        return new UsageTaskResult(TaskKind.DAY, date, mapItems(response), null);
+    }
 
-        BigDecimal userBudgetCapacityCredits = null;
-        BigDecimal userBudgetConsumedCredits = null;
+    private BudgetLookupResult lookupUserBudgetSafely(String org, String login) {
+        Optional<BudgetDto> applicableBudget;
         boolean universalBudget = false;
         boolean userBudgetLookupUnavailable = false;
-        boolean preventFurtherUserBudgetUsage = false;
-        if (yearMonth.equals(YearMonth.now(ZoneOffset.UTC))) {
-            Optional<BudgetDto> applicableBudget;
-            try {
-                applicableBudget = findUserAiCreditsBudget(org, login);
-                if (applicableBudget.isEmpty()) {
-                    applicableBudget = findUniversalAiCreditsBudget(org, login);
-                    universalBudget = applicableBudget.isPresent();
-                }
-            } catch (GitHubApiException ex) {
-                LOG.warnf("GitHub API failed to retrieve user budgets for %s/%s. HTTP %d: %s",
-                        org, login, ex.getHttpStatus(), ex.getSummary());
-                applicableBudget = Optional.empty();
-                userBudgetLookupUnavailable = true;
-            } catch (WebApplicationException ex) {
-                int status = ex.getResponse().getStatus();
-                String summary = buildSafeSummary(status);
-                LOG.warnf("GitHub API failed to retrieve user budgets for %s/%s after retries. HTTP %d: %s",
-                        org, login, status, summary);
-                applicableBudget = Optional.empty();
-                userBudgetLookupUnavailable = true;
-            } catch (ProcessingException ex) {
-                // Budget lookup is optional; preserve the usage already fetched even if it fails.
-                LOG.warnf("GitHub API failed to process user budget lookup for %s/%s", org, login);
-                applicableBudget = Optional.empty();
-                userBudgetLookupUnavailable = true;
+        try {
+            applicableBudget = findUserAiCreditsBudget(org, login);
+            if (applicableBudget.isEmpty()) {
+                applicableBudget = findUniversalAiCreditsBudget(org, login);
+                universalBudget = applicableBudget.isPresent();
             }
-            userBudgetCapacityCredits = applicableBudget.map(BudgetDto::getBudgetAmount)
-                    .map(GitHubApiUsageRepository::toAiCreditAmount)
-                    .orElse(null);
-            userBudgetConsumedCredits = applicableBudget.map(BudgetDto::getConsumedAmount)
-                    .map(GitHubApiUsageRepository::toAiCreditAmount)
-                    .orElse(null);
-            preventFurtherUserBudgetUsage = applicableBudget
-                    .map(BudgetDto::isPreventFurtherUsage)
-                    .orElse(false);
+        } catch (GitHubApiException ex) {
+            LOG.warnf("GitHub API failed to retrieve user budgets for %s/%s. HTTP %d: %s",
+                    org, login, ex.getHttpStatus(), ex.getSummary());
+            applicableBudget = Optional.empty();
+            userBudgetLookupUnavailable = true;
+        } catch (WebApplicationException ex) {
+            int status = ex.getResponse().getStatus();
+            String summary = buildSafeSummary(status);
+            LOG.warnf("GitHub API failed to retrieve user budgets for %s/%s after retries. HTTP %d: %s",
+                    org, login, status, summary);
+            applicableBudget = Optional.empty();
+            userBudgetLookupUnavailable = true;
+        } catch (ProcessingException ex) {
+            // Budget lookup is optional; preserve usage even if it fails.
+            LOG.warnf("GitHub API failed to process user budget lookup for %s/%s", org, login);
+            applicableBudget = Optional.empty();
+            userBudgetLookupUnavailable = true;
         }
-        return new MonthlyUsageReport(org, login, yearMonth, dailyUsages, Instant.now(),
-                null, false, userBudgetCapacityCredits, userBudgetConsumedCredits,
-                universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage);
+        BigDecimal capacityCredits = applicableBudget.map(BudgetDto::getBudgetAmount)
+                .map(GitHubApiUsageRepository::toAiCreditAmount)
+                .orElse(null);
+        BigDecimal consumedCredits = applicableBudget.map(BudgetDto::getConsumedAmount)
+                .map(GitHubApiUsageRepository::toAiCreditAmount)
+                .orElse(null);
+        boolean preventFurtherUsage = applicableBudget
+                .map(BudgetDto::isPreventFurtherUsage)
+                .orElse(false);
+        return new BudgetLookupResult(capacityCredits, consumedCredits,
+                universalBudget, userBudgetLookupUnavailable, preventFurtherUsage);
+    }
+
+    private <T> T executeWithExecutor(Function<ExecutorService, T> work) {
+        ExecutorService configured = executorServiceOverride != null
+                ? executorServiceOverride
+                : managedExecutorService;
+        if (configured != null) {
+            return work.apply(configured);
+        }
+        try (ExecutorService fallback = Executors.newVirtualThreadPerTaskExecutor()) {
+            return work.apply(fallback);
+        }
+    }
+
+    private <T> T executeWithPermit(Supplier<T> action) {
+        Semaphore semaphore = requestSemaphore();
+        try {
+            semaphore.acquire();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException(
+                    "GitHub API call interrupted while waiting for concurrency permit");
+        }
+        try {
+            return action.get();
+        } finally {
+            semaphore.release();
+        }
+    }
+
+    static void cancelAll(List<? extends Future<?>> futures) {
+        for (Future<?> future : futures) {
+            if (!future.isDone()) {
+                future.cancel(true);
+            }
+        }
+    }
+
+    public static Throwable unwrapCause(Throwable throwable) {
+        Throwable current = throwable;
+        while ((current instanceof ExecutionException || current instanceof CompletionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
+    public static void rethrowUnwrapped(Throwable throwable, String fallbackMessage) {
+        Throwable cause = unwrapCause(throwable);
+        if (cause instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (cause instanceof Error error) {
+            throw error;
+        }
+        throw new GitHubApiException(500, fallbackMessage, cause);
+    }
+
+    private enum TaskKind {
+        DAY,
+        BUDGET
+    }
+
+    private record UsageTaskResult(
+            TaskKind kind,
+            LocalDate date,
+            List<UsageItem> items,
+            BudgetLookupResult budget) {}
+
+    private record BudgetLookupResult(
+            BigDecimal capacityCredits,
+            BigDecimal consumedCredits,
+            boolean universalBudget,
+            boolean unavailable,
+            boolean preventFurtherUsage) {
+        static BudgetLookupResult none() {
+            return new BudgetLookupResult(null, null, false, false, false);
+        }
     }
 
     @Override
@@ -194,7 +372,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
     public Optional<CopilotBillingInfo> findCopilotBillingInfo(String org) {
         CopilotBillingResponse response;
         try {
-            response = self.fetchCopilotBillingWithRetry(org);
+            response = executeWithPermit(() -> self.fetchCopilotBillingWithRetry(org));
         } catch (GitHubApiException ex) {
             // A 404 may indicate missing or inaccessible billing information.
             if (ex.getHttpStatus() == 404) {
@@ -243,7 +421,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
     public Optional<LocalDate> findCopilotSeatAssignmentDate(String org, String login) {
         try {
             return Optional.of(assignmentDate(handleExhaustedRetries(
-                    () -> self.fetchCopilotSeatWithRetry(org, login),
+                    () -> executeWithPermit(() -> self.fetchCopilotSeatWithRetry(org, login)),
                     "copilot seat %s/%s".formatted(org, login))));
         } catch (GitHubApiException ex) {
             if (ex.getHttpStatus() == 404) {
@@ -414,7 +592,9 @@ public class GitHubApiUsageRepository implements UsageRepository {
     private Optional<BudgetDto> findAiCreditsBudget(String org, String login, String scope) {
         int page = 1;
         while (true) {
-            BudgetsResponse response = self.fetchBudgetsWithRetry(org, page, scope, login);
+            int currentPage = page;
+            BudgetsResponse response = executeWithPermit(
+                    () -> self.fetchBudgetsWithRetry(org, currentPage, scope, login));
             Optional<BudgetDto> budget = response.getBudgets().stream()
                     .filter(dto -> scope.equalsIgnoreCase(dto.getBudgetScope()))
                     .filter(dto -> USER_SCOPE.equals(scope)
