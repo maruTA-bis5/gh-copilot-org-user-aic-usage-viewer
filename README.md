@@ -23,6 +23,7 @@ The application reads the following values via **MicroProfile Config** (environm
 |----------|---------------------|-------------|
 | `github.pat` | `GITHUB_PAT` | Personal Access Token with **Organization administration: read** permission |
 | `github.org` | `GITHUB_ORG` | Target GitHub Organization login (e.g. `my-org`) |
+| `github.api.maxConcurrency` | `GITHUB_API_MAX_CONCURRENCY` | Maximum concurrent GitHub API requests for the per-user view (default: `6`; non-positive or invalid values fall back to `6`) |
 
 Edit `src/main/resources/META-INF/microprofile-config.properties` to supply defaults, or export the environment variables before running.
 
@@ -80,7 +81,7 @@ webapp/
 ### Key design decisions
 
 * **`UsageRepository` interface** – swappable between `GitHubApiUsageRepository` (MVP) and a future `SqliteUsageRepository` without touching the service layer.
-* **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month to produce a daily breakdown.
+* **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month (up to today in UTC for the current month; full month for past months) to produce a daily breakdown. Requests run concurrently on virtual threads (`ManagedExecutorService`) bounded by `github.api.maxConcurrency` (default `6`). For the current UTC month, the user budget lookup and Copilot billing → seat lookup run in parallel with the daily usage requests.
 * **Fixed-delay retry** – up to 2 retries with a fixed 1-second delay on HTTP 429 / 5xx; non-retryable errors (4xx except 429) are surfaced immediately.
 * **Token never exposed** – the PAT is injected server-side only; it is masked in logs and never sent to the browser.
 

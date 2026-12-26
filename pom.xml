@@ -180,6 +180,8 @@
             <layer>microprofile-rest-client</layer>
             <!-- MicroProfile Fault Tolerance (SmallRye) -->
             <layer>microprofile-fault-tolerance</layer>
+            <!-- Jakarta Concurrency (ManagedExecutorService / Virtual Threads) -->
+            <layer>ee-concurrency</layer>
           </layers>
 	  <name>ROOT.war</name>
         </configuration>
