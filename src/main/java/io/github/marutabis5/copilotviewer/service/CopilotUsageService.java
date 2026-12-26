@@ -58,7 +58,7 @@ public class CopilotUsageService {
     @ConfigProperty(name = "github.org")
     String org;
 
-    @Resource(lookup = GitHubApiConcurrencyConfig.EXECUTOR_JNDI_NAME)
+    @Resource(lookup = GitHubApiConcurrencyConfig.COORDINATOR_EXECUTOR_JNDI_NAME)
     ManagedExecutorService managedExecutorService;
 
     /** Optional executor override for unit tests running outside a Jakarta EE container. */

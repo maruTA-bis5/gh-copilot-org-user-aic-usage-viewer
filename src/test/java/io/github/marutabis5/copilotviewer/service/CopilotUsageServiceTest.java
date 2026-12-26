@@ -6,6 +6,14 @@ import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository;
+import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubBillingClient;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.AiCreditUsageResponse;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.BudgetDto;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.BudgetsResponse;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.CopilotBillingResponse;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.CopilotSeatDto;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.SeatBreakdownDto;
+import io.github.marutabis5.copilotviewer.infrastructure.github.dto.UsageItemDto;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -15,17 +23,20 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -592,6 +603,115 @@ class CopilotUsageServiceTest {
 
         assertThat(result.getIncludedCredits()).isNull();
         assertThat(result.isIncludedCreditsUnavailable()).isFalse();
+    }
+
+    @Test
+    void findUsage_concurrentCurrentMonthQueriesDoNotStarveWithSeparateFiniteExecutors() throws Exception {
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-03T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        GitHubBillingClient billingClient = mock(GitHubBillingClient.class);
+
+        when(billingClient.getAiCreditUsage(eq(TEST_ORG), eq(2026), eq(12), anyInt(), anyString()))
+                .thenAnswer(inv -> {
+                    UsageItemDto item = new UsageItemDto();
+                    item.setProduct("Copilot");
+                    item.setSku("AI Credits");
+                    item.setModel("gpt-4o");
+                    item.setUnitType("credits");
+                    item.setGrossQuantity(10.0);
+                    item.setNetQuantity(10.0);
+                    AiCreditUsageResponse response = new AiCreditUsageResponse();
+                    response.setUsageItems(List.of(item));
+                    return response;
+                });
+
+        when(billingClient.getBudgets(eq(TEST_ORG), eq(100), eq(1), eq("user"), anyString()))
+                .thenAnswer(inv -> {
+                    String login = inv.getArgument(4);
+                    BudgetDto budget = new BudgetDto();
+                    budget.setId("budget-" + login);
+                    budget.setBudgetScope("user");
+                    budget.setUser(login);
+                    budget.setBudgetType("BundlePricing");
+                    budget.setBudgetProductSku("ai_credits");
+                    budget.setBudgetAmount(10.0);
+                    budget.setConsumedAmount(1.0);
+                    BudgetsResponse response = new BudgetsResponse();
+                    response.setBudgets(List.of(budget));
+                    response.setHasNextPage(false);
+                    return response;
+                });
+
+        when(billingClient.getCopilotBilling(TEST_ORG))
+                .thenAnswer(inv -> {
+                    SeatBreakdownDto breakdown = new SeatBreakdownDto();
+                    breakdown.setTotal(2);
+                    CopilotBillingResponse response = new CopilotBillingResponse();
+                    response.setPlanType("business");
+                    response.setSeatBreakdown(breakdown);
+                    return response;
+                });
+
+        when(billingClient.getCopilotSeat(eq(TEST_ORG), anyString()))
+                .thenAnswer(inv -> {
+                    CopilotSeatDto seat = new CopilotSeatDto();
+                    seat.setCreatedAt("2026-01-01T00:00:00Z");
+                    return seat;
+                });
+
+        ExecutorService coordinatorExecutor = Executors.newFixedThreadPool(2);
+        ExecutorService leafExecutor = Executors.newFixedThreadPool(2);
+        ExecutorService callers = Executors.newFixedThreadPool(4);
+        try {
+            GitHubApiUsageRepository realRepo = new GitHubApiUsageRepository();
+            setField(realRepo, "billingClient", billingClient);
+            setField(realRepo, "self", realRepo);
+            setField(realRepo, "executorServiceOverride", leafExecutor);
+            setField(realRepo, "clock", fixedClock);
+
+            CopilotUsageService isolatedService = new CopilotUsageService();
+            isolatedService.apiRepository = realRepo;
+            isolatedService.org = TEST_ORG;
+            isolatedService.executorServiceOverride = coordinatorExecutor;
+            isolatedService.clock = fixedClock;
+
+            int queryCount = 4;
+            CountDownLatch ready = new CountDownLatch(queryCount);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<MonthlyUsageReport>> futures = new ArrayList<>(queryCount);
+            for (int i = 0; i < queryCount; i++) {
+                String login = "user-" + i;
+                futures.add(callers.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for concurrent callers");
+                    }
+                    return isolatedService.findUsage(login, ym.toString());
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            for (int i = 0; i < queryCount; i++) {
+                MonthlyUsageReport report = futures.get(i).get(5, TimeUnit.SECONDS);
+                assertThat(report.getLogin()).isEqualTo("user-" + i);
+                assertThat(report.getDailyUsages()).hasSize(3);
+                assertThat(report.getTotalGrossQuantity()).isEqualTo(30.0);
+                assertThat(report.getUserBudgetCapacityCredits()).isEqualByComparingTo("1000");
+                assertThat(report.getIncludedCredits()).isEqualByComparingTo(
+                        PoolCapacityCalculator.calculatePoolCapacity("business", 1, ym));
+            }
+        } finally {
+            callers.shutdownNow();
+            coordinatorExecutor.shutdownNow();
+            leafExecutor.shutdownNow();
+        }
+    }
+
+    private static void setField(Object target, String fieldName, Object value) throws Exception {
+        Field field = target.getClass().getDeclaredField(fieldName);
+        field.setAccessible(true);
+        field.set(target, value);
     }
 
     private static Clock mutableUtcClock(AtomicReference<Instant> instantRef) {

@@ -8,17 +8,33 @@ import org.jboss.logging.Logger;
 import java.util.Optional;
 
 /**
- * Declares the virtual-thread {@code ManagedExecutorService} used for parallel
- * GitHub API calls and centralises validation of concurrency configuration.
+ * Declares separate virtual-thread {@code ManagedExecutorService} definitions for
+ * coordinator orchestration and leaf GitHub API tasks, and centralises validation
+ * of concurrency configuration.
+ *
+ * <p>Both definitions specify an explicit {@code maxAsync} because omitting it
+ * ({@code -1}) causes WildFly to apply {@code availableProcessors() * 2} as a finite
+ * cap, which can throttle {@code github.api.maxConcurrency} and starve nested
+ * parent-to-child execution when coordinator and leaf tasks share a pool.</p>
  */
 @ApplicationScoped
 @ManagedExecutorDefinition(
+        name = GitHubApiConcurrencyConfig.COORDINATOR_EXECUTOR_JNDI_NAME,
+        virtual = true,
+        maxAsync = GitHubApiConcurrencyConfig.COORDINATOR_MAX_ASYNC
+)
+@ManagedExecutorDefinition(
         name = GitHubApiConcurrencyConfig.EXECUTOR_JNDI_NAME,
-        virtual = true
+        virtual = true,
+        maxAsync = GitHubApiConcurrencyConfig.LEAF_MAX_ASYNC
 )
 public class GitHubApiConcurrencyConfig {
 
+    public static final String COORDINATOR_EXECUTOR_JNDI_NAME =
+            "java:app/concurrent/GitHubApiCoordinatorExecutor";
     public static final String EXECUTOR_JNDI_NAME = "java:app/concurrent/GitHubApiExecutor";
+    public static final int COORDINATOR_MAX_ASYNC = 64;
+    public static final int LEAF_MAX_ASYNC = 128;
     public static final String MAX_CONCURRENCY_PROPERTY = "github.api.maxConcurrency";
     public static final int DEFAULT_MAX_CONCURRENCY = 6;
 
