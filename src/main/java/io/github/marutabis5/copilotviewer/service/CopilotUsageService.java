@@ -172,7 +172,7 @@ public class CopilotUsageService {
     }
 
     private Optional<BigDecimal> fetchIncludedCredits(String orgValue, String login, YearMonth ym) {
-        return apiRepository.findCopilotBillingInfo(orgValue)
+        return apiRepository.findCopilotBillingInfoForPerUser(orgValue)
                 .map(billingInfo -> {
                     validatePlanType(billingInfo, ym);
                     return apiRepository.findCopilotSeatAssignmentDate(orgValue, login)

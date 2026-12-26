@@ -248,7 +248,7 @@ class CopilotUsageServiceTest {
         YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "new-user", ym))
                 .thenReturn(new MonthlyUsageReport(TEST_ORG, "new-user", ym, List.of(), Instant.EPOCH));
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
         when(apiRepository.findCopilotSeatAssignmentDate(TEST_ORG, "new-user"))
                 .thenReturn(Optional.of(ym.atDay(2)));
@@ -270,7 +270,7 @@ class CopilotUsageServiceTest {
                 null, false, BigDecimal.valueOf(1000), BigDecimal.valueOf(250), true, false, true);
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(report);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenReturn(Optional.empty());
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG)).thenReturn(Optional.empty());
 
         MonthlyUsageReport result = service.findUsage("octocat", ym.toString());
 
@@ -290,7 +290,7 @@ class CopilotUsageServiceTest {
                 null, false, null, null, false, true);
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(report);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenReturn(Optional.empty());
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG)).thenReturn(Optional.empty());
 
         MonthlyUsageReport result = service.findUsage("octocat", ym.toString());
 
@@ -303,7 +303,7 @@ class CopilotUsageServiceTest {
         YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "existing", ym))
                 .thenReturn(buildReport("existing", ym));
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
         when(apiRepository.findCopilotSeatAssignmentDate(TEST_ORG, "existing"))
                 .thenReturn(Optional.of(ym.minusMonths(1).atDay(1)));
@@ -317,7 +317,7 @@ class CopilotUsageServiceTest {
         YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "no-seat", ym))
                 .thenReturn(buildReport("no-seat", ym));
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenReturn(Optional.of(new CopilotBillingInfo(0, "business")));
         when(apiRepository.findCopilotSeatAssignmentDate(TEST_ORG, "no-seat"))
                 .thenReturn(Optional.empty());
@@ -334,7 +334,7 @@ class CopilotUsageServiceTest {
         MonthlyUsageReport original = buildReport("octocat", ym);
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(original);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenReturn(Optional.empty());
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG)).thenReturn(Optional.empty());
 
         MonthlyUsageReport report = service.findUsage("octocat", ym.toString());
 
@@ -356,7 +356,7 @@ class CopilotUsageServiceTest {
         lenient().when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(buildReport("octocat", ym));
         GitHubApiException failure = new GitHubApiException(status, "Billing API failed");
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenThrow(failure);
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG)).thenThrow(failure);
 
         assertThatThrownBy(() -> service.findUsage("octocat", ym.toString())).isSameAs(failure);
         verify(apiRepository, never()).findCopilotSeatAssignmentDate(anyString(), anyString());
@@ -367,7 +367,7 @@ class CopilotUsageServiceTest {
         YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         lenient().when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(buildReport("octocat", ym));
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenReturn(Optional.of(new CopilotBillingInfo(1, "unknown")));
 
         assertThatThrownBy(() -> service.findUsage("octocat", ym.toString()))
@@ -387,6 +387,7 @@ class CopilotUsageServiceTest {
         assertThat(report.getIncludedCredits()).isNull();
         assertThat(report.isIncludedCreditsUnavailable()).isFalse();
         verify(apiRepository, never()).findCopilotBillingInfo(anyString());
+        verify(apiRepository, never()).findCopilotBillingInfoForPerUser(anyString());
         verify(apiRepository, never()).findCopilotSeatAssignmentDate(anyString(), anyString());
     }
 
@@ -457,7 +458,7 @@ class CopilotUsageServiceTest {
                     }
                     return usage;
                 });
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenAnswer(inv -> {
                     bothEntered.countDown();
                     if (!bothEntered.await(5, TimeUnit.SECONDS)) {
@@ -501,7 +502,7 @@ class CopilotUsageServiceTest {
                     }
                     return buildReport("octocat", ym);
                 });
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenAnswer(inv -> {
                     if (!usageStarted.await(5, TimeUnit.SECONDS)) {
                         throw new IllegalStateException("Timed out waiting for usage task to start");
@@ -529,7 +530,7 @@ class CopilotUsageServiceTest {
                     }
                     throw failure;
                 });
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenAnswer(inv -> {
                     billingStarted.countDown();
                     try {
@@ -557,7 +558,7 @@ class CopilotUsageServiceTest {
 
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(usage);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenAnswer(inv -> {
                     nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
                     return Optional.of(new CopilotBillingInfo(2, "business"));
@@ -581,7 +582,7 @@ class CopilotUsageServiceTest {
 
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
                 .thenReturn(buildReport("octocat", ym));
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
                 .thenAnswer(inv -> {
                     nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
                     return Optional.empty();

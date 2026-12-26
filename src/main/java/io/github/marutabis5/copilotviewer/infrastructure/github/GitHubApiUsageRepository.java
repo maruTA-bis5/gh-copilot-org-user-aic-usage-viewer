@@ -110,7 +110,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
         return GitHubApiConcurrencyConfig.resolveMaxConcurrency(raw);
     }
 
-    private Semaphore requestSemaphore() {
+    Semaphore requestSemaphore() {
         Semaphore current = requestSemaphore;
         if (current == null) {
             synchronized (this) {
@@ -386,9 +386,23 @@ public class GitHubApiUsageRepository implements UsageRepository {
 
     @Override
     public Optional<CopilotBillingInfo> findCopilotBillingInfo(String org) {
+        return fetchCopilotBillingInfo(() -> self.fetchCopilotBillingWithRetry(org), org);
+    }
+
+    /**
+     * Retrieves Copilot billing info for the per-user view while honoring the
+     * per-user {@code github.api.maxConcurrency} permit limit.
+     */
+    public Optional<CopilotBillingInfo> findCopilotBillingInfoForPerUser(String org) {
+        return fetchCopilotBillingInfo(
+                () -> executeWithPermit(() -> self.fetchCopilotBillingWithRetry(org)), org);
+    }
+
+    private Optional<CopilotBillingInfo> fetchCopilotBillingInfo(
+            Supplier<CopilotBillingResponse> call, String org) {
         CopilotBillingResponse response;
         try {
-            response = executeWithPermit(() -> self.fetchCopilotBillingWithRetry(org));
+            response = call.get();
         } catch (GitHubApiException ex) {
             // A 404 may indicate missing or inaccessible billing information.
             if (ex.getHttpStatus() == 404) {

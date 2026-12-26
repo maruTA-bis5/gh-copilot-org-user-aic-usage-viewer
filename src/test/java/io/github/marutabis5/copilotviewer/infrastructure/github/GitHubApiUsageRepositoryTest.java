@@ -465,6 +465,83 @@ class GitHubApiUsageRepositoryTest {
                 .isEqualTo(403);
     }
 
+    @Test
+    void findCopilotBillingInfo_doesNotBlockWhenPerUserPermitsAreExhausted() throws InterruptedException {
+        repository.maxConcurrencyConfig = Optional.of("1");
+        repository.initConcurrency();
+        repository.requestSemaphore().acquire();
+        try {
+            SeatBreakdownDto seatBreakdown = new SeatBreakdownDto();
+            seatBreakdown.setTotal(7);
+            CopilotBillingResponse response = new CopilotBillingResponse();
+            response.setSeatBreakdown(seatBreakdown);
+            response.setPlanType("business");
+            when(billingClient.getCopilotBilling("org")).thenReturn(response);
+
+            long startNs = System.nanoTime();
+            var result = repository.findCopilotBillingInfo("org");
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+            assertThat(result).isPresent();
+            assertThat(result.get().getTotalSeats()).isEqualTo(7);
+            assertThat(elapsedMs).isLessThan(2_000L);
+            assertThat(repository.requestSemaphore().availablePermits()).isZero();
+        } finally {
+            repository.requestSemaphore().release();
+        }
+    }
+
+    @Test
+    void findCopilotBillingInfoForPerUser_waitsForPerUserPermitAndReleasesIt() throws InterruptedException {
+        repository.maxConcurrencyConfig = Optional.of("1");
+        repository.initConcurrency();
+        repository.requestSemaphore().acquire();
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch completed = new CountDownLatch(1);
+        SeatBreakdownDto seatBreakdown = new SeatBreakdownDto();
+        seatBreakdown.setTotal(3);
+        CopilotBillingResponse response = new CopilotBillingResponse();
+        response.setSeatBreakdown(seatBreakdown);
+        response.setPlanType("business");
+        when(billingClient.getCopilotBilling("org")).thenAnswer(inv -> {
+            entered.countDown();
+            return response;
+        });
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            AtomicReference<Optional<io.github.marutabis5.copilotviewer.domain.model.CopilotBillingInfo>> resultRef =
+                    new AtomicReference<>();
+            executor.submit(() -> {
+                resultRef.set(repository.findCopilotBillingInfoForPerUser("org"));
+                completed.countDown();
+            });
+
+            // While the sole per-user permit is held, the per-user billing lookup must wait.
+            assertThat(entered.await(200, TimeUnit.MILLISECONDS)).isFalse();
+            repository.requestSemaphore().release();
+
+            assertThat(completed.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(resultRef.get()).isPresent();
+            assertThat(resultRef.get().get().getTotalSeats()).isEqualTo(3);
+            assertThat(repository.requestSemaphore().availablePermits()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void findCopilotBillingInfoForPerUser_returnsEmptyOn404AndPropagatesNon404Errors() {
+        WebApplicationException notFound = webAppException(404);
+        when(billingClient.getCopilotBilling("org-missing")).thenThrow(notFound);
+        assertThat(repository.findCopilotBillingInfoForPerUser("org-missing")).isEmpty();
+
+        WebApplicationException forbidden = webAppException(403);
+        when(billingClient.getCopilotBilling("org-forbidden")).thenThrow(forbidden);
+        assertThatThrownBy(() -> repository.findCopilotBillingInfoForPerUser("org-forbidden"))
+                .isInstanceOf(GitHubApiException.class)
+                .extracting(e -> ((GitHubApiException) e).getHttpStatus())
+                .isEqualTo(403);
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================
