@@ -199,8 +199,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
     private UsageTaskResult fetchDailyUsageTask(String org, String login, LocalDate date) {
         AiCreditUsageResponse response;
         try {
-            response = executeWithPermit(() -> self.fetchDayWithRetry(
-                    org, login, date.getYear(), date.getMonthValue(), date.getDayOfMonth()));
+            response = self.fetchDayWithRetry(
+                    org, login, date.getYear(), date.getMonthValue(), date.getDayOfMonth());
         } catch (WebApplicationException ex) {
             // Retries exhausted – convert to a safe exception with no token exposure.
             int status = ex.getResponse().getStatus();
@@ -395,7 +395,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
      */
     public Optional<CopilotBillingInfo> findCopilotBillingInfoForPerUser(String org) {
         return fetchCopilotBillingInfo(
-                () -> executeWithPermit(() -> self.fetchCopilotBillingWithRetry(org)), org);
+                () -> self.fetchCopilotBillingForPerUserWithRetry(org), org);
     }
 
     private Optional<CopilotBillingInfo> fetchCopilotBillingInfo(
@@ -451,7 +451,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
     public Optional<LocalDate> findCopilotSeatAssignmentDate(String org, String login) {
         try {
             return Optional.of(assignmentDate(handleExhaustedRetries(
-                    () -> executeWithPermit(() -> self.fetchCopilotSeatWithRetry(org, login)),
+                    () -> self.fetchCopilotSeatWithRetry(org, login),
                     "copilot seat %s/%s".formatted(org, login))));
         } catch (GitHubApiException ex) {
             if (ex.getHttpStatus() == 404) {
@@ -498,13 +498,14 @@ public class GitHubApiUsageRepository implements UsageRepository {
     @Retry(maxRetries = 2, delay = 1_000, delayUnit = ChronoUnit.MILLIS,
            retryOn = WebApplicationException.class, jitter = 0)
     CopilotSeatDto fetchCopilotSeatWithRetry(String org, String login) {
-        return executeWithRetryHandling(
+        return executeWithPermit(() -> executeWithRetryHandling(
                 () -> billingClient.getCopilotSeat(org, login),
-                "copilot seat %s/%s".formatted(org, login));
+                "copilot seat %s/%s".formatted(org, login)));
     }
 
     /**
      * Calls the GitHub API for a single day.
+     * The concurrency permit is acquired per attempt so retry backoff never holds a permit.
      * Retryable failures (HTTP 429 / 5xx) rethrow the {@link WebApplicationException}
      * so that the MicroProfile Fault Tolerance {@link Retry} interceptor can retry.
      * Non-retryable failures (other 4xx) throw {@link GitHubApiException} directly,
@@ -514,9 +515,9 @@ public class GitHubApiUsageRepository implements UsageRepository {
            retryOn = WebApplicationException.class, jitter = 0)
     AiCreditUsageResponse fetchDayWithRetry(String org, String login,
                                             int year, int month, int day) {
-        return executeWithRetryHandling(
+        return executeWithPermit(() -> executeWithRetryHandling(
                 () -> billingClient.getAiCreditUsage(org, year, month, day, login),
-                "%s/%s %04d-%02d-%02d".formatted(org, login, year, month, day));
+                "%s/%s %04d-%02d-%02d".formatted(org, login, year, month, day)));
     }
 
     /**
@@ -544,10 +545,26 @@ public class GitHubApiUsageRepository implements UsageRepository {
 
     @Retry(maxRetries = 2, delay = 1_000, delayUnit = ChronoUnit.MILLIS,
            retryOn = WebApplicationException.class, jitter = 0)
+    CopilotBillingResponse fetchCopilotBillingForPerUserWithRetry(String org) {
+        return executeWithPermit(() -> executeWithRetryHandling(
+                () -> billingClient.getCopilotBilling(org),
+                "copilot billing %s".formatted(org)));
+    }
+
+    @Retry(maxRetries = 2, delay = 1_000, delayUnit = ChronoUnit.MILLIS,
+           retryOn = WebApplicationException.class, jitter = 0)
     BudgetsResponse fetchBudgetsWithRetry(String org, int page, String scope, String user) {
         return executeWithRetryHandling(
                 () -> billingClient.getBudgets(org, 100, page, scope, user),
                 "budgets %s page %d".formatted(org, page));
+    }
+
+    @Retry(maxRetries = 2, delay = 1_000, delayUnit = ChronoUnit.MILLIS,
+           retryOn = WebApplicationException.class, jitter = 0)
+    BudgetsResponse fetchPerUserBudgetsWithRetry(String org, int page, String scope, String user) {
+        return executeWithPermit(() -> executeWithRetryHandling(
+                () -> billingClient.getBudgets(org, 100, page, scope, user),
+                "budgets %s page %d".formatted(org, page)));
     }
 
     private <T> T executeWithRetryHandling(Supplier<T> action, String context) {
@@ -623,8 +640,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
         int page = 1;
         while (true) {
             int currentPage = page;
-            BudgetsResponse response = executeWithPermit(
-                    () -> self.fetchBudgetsWithRetry(org, currentPage, scope, login));
+            BudgetsResponse response = self.fetchPerUserBudgetsWithRetry(org, currentPage, scope, login);
             Optional<BudgetDto> budget = response.getBudgets().stream()
                     .filter(dto -> scope.equalsIgnoreCase(dto.getBudgetScope()))
                     .filter(dto -> USER_SCOPE.equals(scope)

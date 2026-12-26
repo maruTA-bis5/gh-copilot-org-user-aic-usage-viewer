@@ -22,6 +22,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.YearMonth;
 import java.time.LocalDate;
@@ -44,6 +45,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -478,17 +480,45 @@ class GitHubApiUsageRepositoryTest {
             response.setPlanType("business");
             when(billingClient.getCopilotBilling("org")).thenReturn(response);
 
-            long startNs = System.nanoTime();
-            var result = repository.findCopilotBillingInfo("org");
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            var result = assertTimeoutPreemptively(
+                    Duration.ofSeconds(2),
+                    () -> repository.findCopilotBillingInfo("org"));
 
             assertThat(result).isPresent();
             assertThat(result.get().getTotalSeats()).isEqualTo(7);
-            assertThat(elapsedMs).isLessThan(2_000L);
             assertThat(repository.requestSemaphore().availablePermits()).isZero();
         } finally {
             repository.requestSemaphore().release();
         }
+    }
+
+    @Test
+    void perUserRetryMethods_releasePermitOnRetryableException() {
+        repository.maxConcurrencyConfig = Optional.of("1");
+        repository.initConcurrency();
+
+        WebApplicationException rateLimited = webAppException(429);
+        WebApplicationException serverError = webAppException(503);
+        when(billingClient.getAiCreditUsage("org", 2026, 12, 1, "alice")).thenThrow(rateLimited);
+        when(billingClient.getCopilotSeat("org", "alice")).thenThrow(serverError);
+        when(billingClient.getCopilotBilling("org")).thenThrow(rateLimited);
+        when(billingClient.getBudgets("org", 100, 1, "user", "alice")).thenThrow(serverError);
+
+        assertThatThrownBy(() -> repository.fetchDayWithRetry("org", "alice", 2026, 12, 1))
+                .isSameAs(rateLimited);
+        assertThat(repository.requestSemaphore().availablePermits()).isEqualTo(1);
+
+        assertThatThrownBy(() -> repository.fetchCopilotSeatWithRetry("org", "alice"))
+                .isSameAs(serverError);
+        assertThat(repository.requestSemaphore().availablePermits()).isEqualTo(1);
+
+        assertThatThrownBy(() -> repository.fetchCopilotBillingForPerUserWithRetry("org"))
+                .isSameAs(rateLimited);
+        assertThat(repository.requestSemaphore().availablePermits()).isEqualTo(1);
+
+        assertThatThrownBy(() -> repository.fetchPerUserBudgetsWithRetry("org", 1, "user", "alice"))
+                .isSameAs(serverError);
+        assertThat(repository.requestSemaphore().availablePermits()).isEqualTo(1);
     }
 
     @Test
