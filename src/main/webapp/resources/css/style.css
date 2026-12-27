@@ -4,7 +4,10 @@ body { font-family: sans-serif; margin: 1.5rem; background: #f8f9fa; }
 .summary-card { background: #fff; border: 1px solid #dee2e6; border-radius: 6px; padding: 1rem; text-align: center; }
 .summary-card .value { font-size: 1.75rem; font-weight: bold; color: var(--p-primary-color); }
 .summary-card .label { font-size: 0.85rem; color: var(--text-color-secondary); margin-top: 0.25rem; }
-.chart-controls { margin-bottom: 0.75rem; }
+.chart-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1.5rem; margin-bottom: 0.75rem; }
+.chart-control-group { display: inline-flex; align-items: center; gap: 0.5rem; }
+.chart-control-group .ui-outputlabel { margin: 0; line-height: 1; }
+.chart-control-group .ui-selectonebutton { display: inline-flex; align-items: center; }
 .chart-container { position: relative; width: 100%; min-height: 300px; height: 380px; }
 .chart-container div.ui-chart { height: 100%; width: 100%; }
 .chart-container div.ui-chart > canvas { height: 100% !important; width: 100% !important; }

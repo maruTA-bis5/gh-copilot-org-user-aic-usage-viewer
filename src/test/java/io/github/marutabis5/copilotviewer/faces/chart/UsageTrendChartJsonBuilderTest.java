@@ -46,6 +46,10 @@ class UsageTrendChartJsonBuilderTest {
         assertThat(json).contains("\"fill\":true");
         assertThat(json).contains("\"stack\":\"gross\"");
         assertThat(json).contains("\"stacked\":true");
+        JsonNode yTitle = JsonMapper.builder().build().readTree(json)
+                .path("options").path("scales").path("y").path("title");
+        assertThat(yTitle.path("display").asBoolean()).isTrue();
+        assertThat(yTitle.path("text").asString()).isEqualTo("AI Credits");
     }
 
     @Test
@@ -157,6 +161,10 @@ class UsageTrendChartJsonBuilderTest {
         assertThat(json).contains("\"fill\":true");
         assertThat(json).contains("\"stack\":\"gross\"");
         assertThat(json).contains("\"stacked\":true");
+        JsonNode yTitle = JsonMapper.builder().build().readTree(json)
+                .path("options").path("scales").path("y").path("title");
+        assertThat(yTitle.path("display").asBoolean()).isTrue();
+        assertThat(yTitle.path("text").asString()).isEqualTo("AI Credits");
     }
 
     @Test

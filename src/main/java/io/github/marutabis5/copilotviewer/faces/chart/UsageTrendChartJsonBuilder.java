@@ -7,6 +7,7 @@ import software.xdev.chartjs.model.data.LineData;
 import software.xdev.chartjs.model.dataset.LineDataset;
 import software.xdev.chartjs.model.options.LineOptions;
 import software.xdev.chartjs.model.options.scale.Scales;
+import software.xdev.chartjs.model.options.scale.cartesian.AbstractCartesianScaleOptions;
 import software.xdev.chartjs.model.options.scale.cartesian.category.CategoryScaleOptions;
 import software.xdev.chartjs.model.options.scale.cartesian.linear.LinearScaleOptions;
 
@@ -102,7 +103,10 @@ public class UsageTrendChartJsonBuilder {
                         .addScale("x", new CategoryScaleOptions().setStacked(cumulative))
                         .addScale("y", new LinearScaleOptions()
                                 .setBeginAtZero(true)
-                                .setStacked(cumulative)));
+                                .setStacked(cumulative)
+                                .setTitle(new AbstractCartesianScaleOptions.Title()
+                                        .setDisplay(true)
+                                        .setText("AI Credits"))));
 
         return escapeForInlineScript(new LineChart(data, options).toJson());
     }
