@@ -104,7 +104,15 @@ public class UsageTrendChartJsonBuilder {
                                 .setBeginAtZero(true)
                                 .setStacked(cumulative)));
 
-        return new LineChart(data, options).toJson();
+        return escapeForInlineScript(new LineChart(data, options).toJson());
+    }
+
+    private static String escapeForInlineScript(String json) {
+        return json.replace("<", "\\u003c")
+                .replace(">", "\\u003e")
+                .replace("&", "\\u0026")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029");
     }
 
     /**

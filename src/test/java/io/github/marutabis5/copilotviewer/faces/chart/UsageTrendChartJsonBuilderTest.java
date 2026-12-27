@@ -3,6 +3,8 @@ package io.github.marutabis5.copilotviewer.faces.chart;
 import io.github.marutabis5.copilotviewer.domain.model.DailyUsage;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.LocalDate;
 import java.time.YearMonth;
@@ -216,5 +218,27 @@ class UsageTrendChartJsonBuilderTest {
         assertThatThrownBy(() -> builder.buildPerModelSeries(
                 LocalDate.of(2025, 1, 5), LocalDate.of(2025, 1, 4), List.of(), false))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void chartJson_escapesScriptSensitiveCharactersAndPreservesValuesWhenParsed() {
+        String hostile = "</script><script>alert(1)</script>&\u2028\u2029";
+        DailyUsage day = new DailyUsage(LocalDate.of(2025, 1, 1), List.of(
+                new UsageItem("Copilot", "AI Credits", hostile, "credits", 5, 0, 5, 0.5)));
+
+        String singleJson = builder.buildSingleTotalSeries(
+                LocalDate.of(2025, 1, 1), LocalDate.of(2025, 1, 1), List.of(day), hostile, false);
+        String modelJson = builder.buildPerModelSeries(
+                LocalDate.of(2025, 1, 1), LocalDate.of(2025, 1, 1), List.of(day), false);
+
+        JsonMapper mapper = JsonMapper.builder().build();
+        for (String json : List.of(singleJson, modelJson)) {
+            assertThat(json)
+                    .doesNotContain("<", ">", "&", "\u2028", "\u2029")
+                    .contains("\\u003c", "\\u003e", "\\u0026", "\\u2028", "\\u2029");
+            JsonNode root = mapper.readTree(json);
+            assertThat(root.path("data").path("datasets").get(0).path("label").asString())
+                    .isEqualTo(hostile);
+        }
     }
 }

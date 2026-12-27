@@ -248,7 +248,9 @@ public class CopilotUsageService {
      * Fetches the organization credit pool overview and day-by-day org-wide usage in parallel
      * on the coordinator executor.
      *
-     * <p>If the overview fails, the sibling daily-usage task is cancelled immediately and the
+     * <p>Billing info and plan type are validated before fanning out parallel requests so an
+     * invalid or unavailable subscription never triggers wasted daily-usage API calls.
+     * If the overview fails, the sibling daily-usage task is cancelled immediately and the
      * overview error is rethrown. If the overview succeeds and only the daily-usage (chart)
      * fetch fails with a non-fatal exception, the overview is preserved and returned with
      * {@code dailyUsageReport == null} and a safe {@code chartErrorDetail}. Errors and
@@ -257,7 +259,7 @@ public class CopilotUsageService {
      * @param yearMonth target year-month
      * @return non-null {@link OrgCreditPoolPageData}
      * @throws ValidationException if the yearMonth input fails validation
-     * @throws GitHubApiException  if the overview API call fails after all retries
+     * @throws GitHubApiException  if billing validation or the overview API call fails
      */
     public OrgCreditPoolPageData getOrgCreditPoolPageData(YearMonth yearMonth) {
         YearMonth ym = validateYearMonth(yearMonth, currentYearMonth());
@@ -266,20 +268,24 @@ public class CopilotUsageService {
 
         LOG.infof("Org credit pool page query started: org=%s, yearMonth=%s", orgValue, ym);
         long startNs = System.nanoTime();
+        CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
 
         OrgCreditPoolPageData pageData = executeWithExecutor(executor -> {
             CompletionService<Object> completionService = new ExecutorCompletionService<>(executor);
-            Future<Object> overviewFuture = completionService.submit(() ->
-                    fetchOrgCreditPoolOverview(orgValue, ym));
-            Future<Object> dailyUsageFuture = completionService.submit(() ->
-                    fetchOrgDailyUsage(repository, orgValue, ym));
-            List<Future<Object>> futures = List.of(overviewFuture, dailyUsageFuture);
+            List<Future<Object>> futures = new ArrayList<>(2);
+            Future<Object> overviewFuture = null;
 
             OrgCreditPoolOverview overview = null;
             MonthlyUsageReport dailyUsage = null;
             Throwable dailyUsageFailure = null;
             boolean completedNormally = false;
             try {
+                overviewFuture = completionService.submit(() ->
+                        fetchOrgCreditPoolOverview(orgValue, ym, billingInfo, startNs));
+                futures.add(overviewFuture);
+                futures.add(completionService.submit(() ->
+                        fetchOrgDailyUsage(repository, orgValue, ym)));
+
                 for (int completed = 0; completed < futures.size(); completed++) {
                     Future<Object> finished = completionService.take();
                     if (finished == overviewFuture) {
@@ -355,14 +361,14 @@ public class CopilotUsageService {
     public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth) {
         YearMonth ym = validateYearMonth(yearMonth, currentYearMonth());
         String orgValue = validateOrg(org);
-        return fetchOrgCreditPoolOverview(orgValue, ym);
-    }
-
-    private OrgCreditPoolOverview fetchOrgCreditPoolOverview(String orgValue, YearMonth ym) {
         LOG.infof("Org credit pool query started: org=%s, yearMonth=%s", orgValue, ym);
         long startNs = System.nanoTime();
-
         CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
+        return fetchOrgCreditPoolOverview(orgValue, ym, billingInfo, startNs);
+    }
+
+    private OrgCreditPoolOverview fetchOrgCreditPoolOverview(
+            String orgValue, YearMonth ym, CopilotBillingInfo billingInfo, long startNs) {
         BigDecimal poolCapacity = null;
         // Recheck UTC month after billing and seat calls so a midnight rollover never
         // turns current seat assignments into historical pool capacity.
