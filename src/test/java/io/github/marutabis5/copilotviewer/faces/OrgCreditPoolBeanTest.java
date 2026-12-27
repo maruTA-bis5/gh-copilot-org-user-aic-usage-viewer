@@ -145,7 +145,7 @@ class OrgCreditPoolBeanTest {
                 .contains("\"labels\":[\"2026-08-01\",\"2026-08-02\",\"2026-08-03\"]")
                 .doesNotContain("2026-08-04")
                 .contains("\"label\":\"test-org\"")
-                .contains("\"data\":[15.0,0.0,0.0]")
+                .contains("\"data\":[15.00,0.00,0.00]")
                 .contains("\"stacked\":false");
 
         bean.setChartSeries("model");
@@ -154,9 +154,9 @@ class OrgCreditPoolBeanTest {
                 .contains("\"labels\":[\"2026-08-01\",\"2026-08-02\",\"2026-08-03\"]")
                 .doesNotContain("2026-08-04")
                 .contains("\"label\":\"gpt-4.1\"")
-                .contains("\"data\":[3.0,3.0,3.0]")
+                .contains("\"data\":[3.00,3.00,3.00]")
                 .contains("\"label\":\"gpt-4o\"")
-                .contains("\"data\":[12.0,12.0,12.0]")
+                .contains("\"data\":[12.00,12.00,12.00]")
                 .contains("\"stacked\":true");
     }
 
@@ -174,7 +174,7 @@ class OrgCreditPoolBeanTest {
 
         assertThat(bean.getUsageChartJson())
                 .contains("\"labels\":[\"2026-08-01\",\"2026-08-02\",\"2026-08-03\"]")
-                .contains("\"data\":[0.0,0.0,0.0]");
+                .contains("\"data\":[0.00,0.00,0.00]");
 
         bean.setChartSeries("model");
         assertThat(bean.getUsageChartJson())

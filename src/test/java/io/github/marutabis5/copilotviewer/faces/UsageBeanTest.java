@@ -128,7 +128,7 @@ class UsageBeanTest {
                 .contains("\"labels\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\"]")
                 .doesNotContain("2026-12-04")
                 .contains("\"label\":\"alice\"")
-                .contains("\"data\":[12.0,0.0,0.0]")
+                .contains("\"data\":[12.00,0.00,0.00]")
                 .contains("\"stacked\":false");
 
         bean.setChartSeries("model");
@@ -138,9 +138,9 @@ class UsageBeanTest {
                 .contains("\"labels\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\"]")
                 .doesNotContain("2026-12-04")
                 .contains("\"label\":\"(unknown)\"")
-                .contains("\"data\":[2.0,2.0,2.0]")
+                .contains("\"data\":[2.00,2.00,2.00]")
                 .contains("\"label\":\"gpt-4o\"")
-                .contains("\"data\":[10.0,10.0,10.0]")
+                .contains("\"data\":[10.00,10.00,10.00]")
                 .contains("\"stacked\":true");
     }
 
