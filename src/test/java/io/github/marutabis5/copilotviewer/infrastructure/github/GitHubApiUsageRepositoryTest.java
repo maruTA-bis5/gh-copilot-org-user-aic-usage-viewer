@@ -71,6 +71,7 @@ class GitHubApiUsageRepositoryTest {
         // Self-reference needed for CDI proxy invocation in production;
         // in unit tests we point self at the plain instance (no @Retry applied).
         repository.self = repository;
+        repository.initConcurrency();
     }
 
     // =========================================================================

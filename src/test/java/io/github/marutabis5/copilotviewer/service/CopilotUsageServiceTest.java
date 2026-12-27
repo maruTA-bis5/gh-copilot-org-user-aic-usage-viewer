@@ -24,6 +24,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
@@ -668,6 +669,7 @@ class CopilotUsageServiceTest {
             setField(realRepo, "self", realRepo);
             setField(realRepo, "executorServiceOverride", leafExecutor);
             setField(realRepo, "clock", fixedClock);
+            invokeMethod(realRepo, "initConcurrency");
 
             CopilotUsageService isolatedService = new CopilotUsageService();
             isolatedService.apiRepository = realRepo;
@@ -712,6 +714,12 @@ class CopilotUsageServiceTest {
         Field field = target.getClass().getDeclaredField(fieldName);
         field.setAccessible(true);
         field.set(target, value);
+    }
+
+    private static void invokeMethod(Object target, String methodName) throws Exception {
+        Method method = target.getClass().getDeclaredMethod(methodName);
+        method.setAccessible(true);
+        method.invoke(target);
     }
 
     private static Clock mutableUtcClock(AtomicReference<Instant> instantRef) {

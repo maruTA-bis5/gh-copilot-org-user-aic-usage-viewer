@@ -98,8 +98,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
 
     Clock clock = Clock.systemUTC();
 
-    private volatile Semaphore requestSemaphore =
-            new Semaphore(GitHubApiConcurrencyConfig.DEFAULT_MAX_CONCURRENCY, true);
+    private Semaphore requestSemaphore;
 
     @PostConstruct
     void initConcurrency() {
