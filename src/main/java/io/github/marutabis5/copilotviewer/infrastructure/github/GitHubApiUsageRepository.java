@@ -118,11 +118,29 @@ public class GitHubApiUsageRepository implements UsageRepository {
     public MonthlyUsageReport findByOrgAndUserAndMonth(String org,
                                                        String login,
                                                        YearMonth yearMonth) {
-        LocalDate todayUtc = LocalDate.now(clock.withZone(ZoneOffset.UTC));
-        YearMonth currentMonthUtc = YearMonth.from(todayUtc);
-        boolean isCurrentMonth = yearMonth.equals(currentMonthUtc);
-        LocalDate firstDay = yearMonth.atDay(1);
-        LocalDate lastDay = isCurrentMonth ? todayUtc : yearMonth.atEndOfMonth();
+        return fetchMonthlyUsage(org, login, login, yearMonth, true);
+    }
+
+    /**
+     * Fetches day-by-day organisation-wide AI credit usage in parallel using the
+     * shared virtual-thread executor and per-attempt concurrency semaphore,
+     * capping the current UTC month at today UTC.
+     *
+     * @param org       GitHub organisation name
+     * @param yearMonth target calendar month
+     * @return a {@link MonthlyUsageReport} with daily entries sorted ascending by date
+     */
+    @Override
+    public MonthlyUsageReport findOrgDailyUsage(String org, YearMonth yearMonth) {
+        return fetchMonthlyUsage(org, null, "", yearMonth, false);
+    }
+
+    private MonthlyUsageReport fetchMonthlyUsage(String org,
+                                                 String loginFilter,
+                                                 String reportLogin,
+                                                 YearMonth yearMonth,
+                                                 boolean includeUserBudget) {
+        DailyFetchWindow window = resolveFetchWindow(yearMonth);
 
         return executeWithExecutor(executor -> {
             CompletionService<UsageTaskResult> completionService =
@@ -132,18 +150,18 @@ public class GitHubApiUsageRepository implements UsageRepository {
             BudgetLookupResult budgetResult = BudgetLookupResult.none();
             boolean completedNormally = false;
             try {
-                for (LocalDate date = firstDay; !date.isAfter(lastDay); date = date.plusDays(1)) {
+                for (LocalDate date = window.firstDay(); !date.isAfter(window.lastDay()); date = date.plusDays(1)) {
                     LocalDate targetDate = date;
                     futures.add(completionService.submit(() ->
-                            fetchDailyUsageTask(org, login, targetDate)));
+                            fetchDailyUsageTask(org, loginFilter, targetDate)));
                 }
-                if (isCurrentMonth) {
+                if (includeUserBudget && window.currentMonth()) {
                     futures.add(completionService.submit(() -> {
                         if (!YearMonth.now(clock.withZone(ZoneOffset.UTC)).equals(yearMonth)) {
                             return new UsageTaskResult(
                                     TaskKind.BUDGET, null, List.of(), BudgetLookupResult.none());
                         }
-                        BudgetLookupResult budget = lookupUserBudgetSafely(org, login);
+                        BudgetLookupResult budget = lookupUserBudgetSafely(org, loginFilter);
                         if (!YearMonth.now(clock.withZone(ZoneOffset.UTC)).equals(yearMonth)) {
                             return new UsageTaskResult(
                                     TaskKind.BUDGET, null, List.of(), BudgetLookupResult.none());
@@ -176,7 +194,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
             }
 
             dailyUsages.sort(Comparator.comparing(DailyUsage::getDate));
-            return new MonthlyUsageReport(org, login, yearMonth, dailyUsages, Instant.now(clock),
+            return new MonthlyUsageReport(org, reportLogin, yearMonth, dailyUsages, Instant.now(clock),
+                    window.lastDay(),
                     null, false,
                     budgetResult.capacityCredits(),
                     budgetResult.consumedCredits(),
@@ -186,7 +205,16 @@ public class GitHubApiUsageRepository implements UsageRepository {
         });
     }
 
+    private DailyFetchWindow resolveFetchWindow(YearMonth yearMonth) {
+        LocalDate todayUtc = LocalDate.now(clock.withZone(ZoneOffset.UTC));
+        boolean isCurrentMonth = yearMonth.equals(YearMonth.from(todayUtc));
+        LocalDate firstDay = yearMonth.atDay(1);
+        LocalDate lastDay = isCurrentMonth ? todayUtc : yearMonth.atEndOfMonth();
+        return new DailyFetchWindow(firstDay, lastDay, isCurrentMonth);
+    }
+
     private UsageTaskResult fetchDailyUsageTask(String org, String login, LocalDate date) {
+        String target = formatTarget(org, login);
         AiCreditUsageResponse response;
         try {
             response = self.fetchDayWithRetry(
@@ -195,14 +223,18 @@ public class GitHubApiUsageRepository implements UsageRepository {
             // Retries exhausted – convert to a safe exception with no token exposure.
             int status = ex.getResponse().getStatus();
             String summary = buildSafeSummary(status);
-            LOG.errorf("GitHub API failed for %s/%s %s after retries. HTTP %d: %s",
-                    org, login, date, status, summary);
+            LOG.errorf("GitHub API failed for %s %s after retries. HTTP %d: %s",
+                    target, date, status, summary);
             throw new GitHubApiException(status, summary, ex);
         } catch (ProcessingException ex) {
-            LOG.errorf("GitHub API request failed for %s/%s %s", org, login, date);
+            LOG.errorf("GitHub API request failed for %s %s", target, date);
             throw new GitHubApiException(500, "GitHub API request failed.", ex);
         }
         return new UsageTaskResult(TaskKind.DAY, date, mapItems(response), null);
+    }
+
+    static String formatTarget(String org, String login) {
+        return (login == null || login.isBlank()) ? org : "%s/%s".formatted(org, login);
     }
 
     private BudgetLookupResult lookupUserBudgetSafely(String org, String login) {
@@ -304,6 +336,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
         }
         throw new GitHubApiException(500, fallbackMessage, cause);
     }
+
+    private record DailyFetchWindow(LocalDate firstDay, LocalDate lastDay, boolean currentMonth) {}
 
     private enum TaskKind {
         DAY,
@@ -507,7 +541,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
                                             int year, int month, int day) {
         return executeWithPermit(() -> executeWithRetryHandling(
                 () -> billingClient.getAiCreditUsage(org, year, month, day, login),
-                "%s/%s %04d-%02d-%02d".formatted(org, login, year, month, day)));
+                "%s %04d-%02d-%02d".formatted(formatTarget(org, login), year, month, day)));
     }
 
     /**
@@ -522,7 +556,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
     AiCreditUsageResponse fetchMonthWithRetry(String org, String login, int year, int month) {
         return executeWithRetryHandling(
                 () -> billingClient.getAiCreditUsage(org, year, month, login),
-                "%s/%s %04d-%02d".formatted(org, login, year, month));
+                "%s %04d-%02d".formatted(formatTarget(org, login), year, month));
     }
 
     @Retry(maxRetries = 2, delay = 1_000, delayUnit = ChronoUnit.MILLIS,

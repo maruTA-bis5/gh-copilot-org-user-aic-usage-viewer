@@ -28,17 +28,21 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.List;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -108,6 +112,502 @@ class CopilotUsageServiceTest {
         MonthlyUsageReport result = service.findUsage("octocat", "2025-01");
 
         assertThat(result.isEmpty()).isTrue();
+    }
+
+    @Test
+    void getOrgDailyUsage_returns_report_from_repository() {
+        YearMonth ym = YearMonth.of(2025, 1);
+        MonthlyUsageReport expected = buildOrgDailyReport(ym);
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym)).thenReturn(expected);
+
+        MonthlyUsageReport result = service.getOrgDailyUsage(ym);
+
+        assertThat(result).isSameAs(expected);
+        assertThat(result.getDailyUsages()).hasSize(2);
+        assertThat(result.getDailyUsages().get(0).getItems())
+                .extracting(UsageItem::getModel)
+                .containsExactly("gpt-4o", "gpt-4.1");
+        verify(apiRepository).findOrgDailyUsage(TEST_ORG, ym);
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_runsOverviewAndDailyUsageInParallel() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        CountDownLatch bothEntered = new CountDownLatch(2);
+        MonthlyUsageReport expectedDaily = buildOrgDailyReport(ym);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    bothEntered.countDown();
+                    if (!bothEntered.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Overview and daily usage did not run in parallel");
+                    }
+                    return emptyOverview(ym);
+                });
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    bothEntered.countDown();
+                    if (!bothEntered.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Daily usage and overview did not run in parallel");
+                    }
+                    return expectedDaily;
+                });
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            service.executorServiceOverride = executor;
+            CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym);
+
+            assertThat(result.overview()).isNotNull();
+            assertThat(result.overview().isPoolCapacityAvailable()).isTrue();
+            assertThat(result.dailyUsageReport()).isSameAs(expectedDaily);
+            assertThat(executor.isShutdown()).isFalse();
+        } finally {
+            service.executorServiceOverride = null;
+        }
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_missingOrInvalidBillingSkipsDailyUsage() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym))
+                .isInstanceOf(GitHubApiException.class)
+                .extracting(e -> ((GitHubApiException) e).getHttpStatus()).isEqualTo(404);
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+        verify(apiRepository, never()).findOrgCreditPoolUsage(anyString(), any());
+        verify(apiRepository, never()).findOrgDailyUsage(anyString(), any());
+
+        reset(apiRepository);
+        GitHubApiException forbidden = new GitHubApiException(403, "Forbidden");
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenThrow(forbidden);
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym)).isSameAs(forbidden);
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+        verify(apiRepository, never()).findOrgCreditPoolUsage(anyString(), any());
+        verify(apiRepository, never()).findOrgDailyUsage(anyString(), any());
+
+        reset(apiRepository);
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(1, "unknown")));
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym))
+                .isInstanceOf(GitHubApiException.class)
+                .extracting(e -> ((GitHubApiException) e).getHttpStatus()).isEqualTo(422);
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+        verify(apiRepository, never()).findOrgCreditPoolUsage(anyString(), any());
+        verify(apiRepository, never()).findOrgDailyUsage(anyString(), any());
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_rejectedSecondSubmissionCancelsFirstTask() throws InterruptedException {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch firstInterrupted = new CountDownLatch(1);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenAnswer(inv -> {
+                    firstStarted.countDown();
+                    try {
+                        new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        firstInterrupted.countDown();
+                        Thread.currentThread().interrupt();
+                    }
+                    return List.of(ym.atDay(1));
+                });
+
+        ExecutorService delegate = Executors.newVirtualThreadPerTaskExecutor();
+        AtomicInteger submissions = new AtomicInteger();
+        ExecutorService rejectingSecond = new AbstractExecutorService() {
+            private boolean shutdown;
+
+            @Override
+            public void execute(Runnable command) {
+                if (submissions.incrementAndGet() == 1) {
+                    delegate.execute(command);
+                    return;
+                }
+                try {
+                    if (!firstStarted.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for first task to start");
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted waiting for first task", ex);
+                }
+                throw new RejectedExecutionException("executor saturated");
+            }
+
+            @Override public void shutdown() { shutdown = true; delegate.shutdown(); }
+            @Override public List<Runnable> shutdownNow() { shutdown = true; return delegate.shutdownNow(); }
+            @Override public boolean isShutdown() { return shutdown; }
+            @Override public boolean isTerminated() { return shutdown && delegate.isTerminated(); }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return delegate.awaitTermination(timeout, unit);
+            }
+        };
+
+        service.executorServiceOverride = rejectingSecond;
+        try {
+            assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym))
+                    .isInstanceOf(RejectedExecutionException.class)
+                    .hasMessageContaining("executor saturated");
+            assertThat(firstInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            service.executorServiceOverride = null;
+            delegate.shutdownNow();
+        }
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_overviewErrorCancelsInFlightDailyUsage() throws InterruptedException {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        GitHubApiException failure = new GitHubApiException(503, "Unavailable");
+        CountDownLatch dailyStarted = new CountDownLatch(1);
+        CountDownLatch dailyInterrupted = new CountDownLatch(1);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    dailyStarted.countDown();
+                    try {
+                        new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        dailyInterrupted.countDown();
+                        Thread.currentThread().interrupt();
+                    }
+                    return buildOrgDailyReport(ym);
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    if (!dailyStarted.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for daily usage task to start");
+                    }
+                    throw failure;
+                });
+
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym)).isSameAs(failure);
+        assertThat(dailyInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_dailyUsageGitHubApiErrorPreservesOverview() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        GitHubApiException failure = new GitHubApiException(403, "Forbidden");
+        CountDownLatch dailyFailed = new CountDownLatch(1);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    if (!dailyFailed.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for daily failure");
+                    }
+                    return emptyOverview(ym);
+                });
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    dailyFailed.countDown();
+                    throw failure;
+                });
+
+        CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym);
+
+        assertThat(result.overview()).isNotNull();
+        assertThat(result.overview().isPoolCapacityAvailable()).isTrue();
+        assertThat(result.dailyUsageReport()).isNull();
+        assertThat(result.isChartUnavailable()).isTrue();
+        assertThat(result.chartErrorDetail()).contains("403", "Forbidden");
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_dailyUsageUnexpectedRuntimeExceptionPreservesOverview() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenReturn(emptyOverview(ym));
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenThrow(new IllegalStateException("boom-secret-detail"));
+
+        CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym);
+
+        assertThat(result.overview()).isNotNull();
+        assertThat(result.dailyUsageReport()).isNull();
+        assertThat(result.isChartUnavailable()).isTrue();
+        assertThat(result.chartErrorDetail())
+                .contains("unexpected error")
+                .doesNotContain("boom-secret-detail");
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_dailyUsageFatalErrorCancelsOverviewAndPropagates() throws InterruptedException {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        AssertionError fatal = new AssertionError("fatal error");
+        CountDownLatch overviewStarted = new CountDownLatch(1);
+        CountDownLatch overviewInterrupted = new CountDownLatch(1);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    overviewStarted.countDown();
+                    try {
+                        new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        overviewInterrupted.countDown();
+                        Thread.currentThread().interrupt();
+                    }
+                    return emptyOverview(ym);
+                });
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    if (!overviewStarted.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for overview task to start");
+                    }
+                    throw fatal;
+                });
+
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym)).isSameAs(fatal);
+        assertThat(overviewInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_rethrowsOverviewErrorEvenIfDailyUsageFailedFirst() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        GitHubApiException dailyFailure = new GitHubApiException(500, "Daily failed");
+        GitHubApiException overviewFailure = new GitHubApiException(503, "Overview failed");
+        CountDownLatch dailyFailed = new CountDownLatch(1);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    dailyFailed.countDown();
+                    throw dailyFailure;
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    if (!dailyFailed.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for daily failure");
+                    }
+                    throw overviewFailure;
+                });
+
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(ym)).isSameAs(overviewFailure);
+    }
+
+    @Test
+    void getOrgCreditPoolOverview_skipsSeatsWhenUtcMonthRollsOverDuringBillingLookup() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return Optional.of(new CopilotBillingInfo(2, "business"));
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(emptyOverview(ym));
+
+        OrgCreditPoolOverview result = service.getOrgCreditPoolOverview(ym);
+
+        assertThat(result.isPoolCapacityAvailable()).isFalse();
+        assertThat(result.getTotalPoolCapacity()).isNull();
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+    }
+
+    @Test
+    void getOrgCreditPoolOverview_dropsCapacityWhenUtcMonthRollsOverDuringSeatLookup() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return List.of(ym.atDay(1));
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(emptyOverview(ym));
+
+        OrgCreditPoolOverview result = service.getOrgCreditPoolOverview(ym);
+
+        assertThat(result.isPoolCapacityAvailable()).isFalse();
+        assertThat(result.getTotalPoolCapacity()).isNull();
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_skipsSeatsWhenUtcMonthRollsOverDuringBillingLookup() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+        MonthlyUsageReport daily = buildOrgDailyReport(ym);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return Optional.of(new CopilotBillingInfo(2, "business"));
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(emptyOverview(ym));
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym)).thenReturn(daily);
+
+        CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym);
+
+        assertThat(result.overview().isPoolCapacityAvailable()).isFalse();
+        assertThat(result.overview().getTotalPoolCapacity()).isNull();
+        assertThat(result.dailyUsageReport()).isSameAs(daily);
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_dropsCapacityWhenUtcMonthRollsOverDuringSeatLookup() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+        MonthlyUsageReport daily = buildOrgDailyReport(ym);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenAnswer(inv -> {
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return List.of(ym.atDay(1));
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(emptyOverview(ym));
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym)).thenReturn(daily);
+
+        CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym);
+
+        assertThat(result.overview().isPoolCapacityAvailable()).isFalse();
+        assertThat(result.overview().getTotalPoolCapacity()).isNull();
+        assertThat(result.dailyUsageReport()).isSameAs(daily);
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_rejectsNullAndFutureMonthsWithoutCallingRepository() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(null))
+                .isInstanceOf(ValidationException.class);
+        assertThatThrownBy(() -> service.getOrgCreditPoolPageData(YearMonth.of(2027, 1)))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("Future");
+        verifyNoInteractions(apiRepository);
+    }
+
+    @Test
+    void getOrgCreditPoolPageData_concurrentQueriesDoNotStarveWithSeparateFiniteExecutors() throws Exception {
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-03T12:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        GitHubBillingClient billingClient = mock(GitHubBillingClient.class);
+
+        when(billingClient.getAiCreditUsage(eq(TEST_ORG), eq(2026), eq(12), anyInt(), isNull()))
+                .thenAnswer(inv -> {
+                    UsageItemDto item = new UsageItemDto();
+                    item.setProduct("Copilot");
+                    item.setSku("AI Credits");
+                    item.setModel("gpt-4o");
+                    item.setUnitType("credits");
+                    item.setGrossQuantity(10.0);
+                    item.setNetQuantity(10.0);
+                    AiCreditUsageResponse response = new AiCreditUsageResponse();
+                    response.setUsageItems(List.of(item));
+                    return response;
+                });
+        when(billingClient.getAiCreditUsage(eq(TEST_ORG), eq(2026), eq(12), isNull()))
+                .thenReturn(new AiCreditUsageResponse());
+        when(billingClient.getBudgets(eq(TEST_ORG), eq(100), eq(1), isNull(), isNull()))
+                .thenReturn(new BudgetsResponse());
+        when(billingClient.getCopilotBilling(TEST_ORG))
+                .thenAnswer(inv -> {
+                    SeatBreakdownDto breakdown = new SeatBreakdownDto();
+                    breakdown.setTotal(1);
+                    CopilotBillingResponse response = new CopilotBillingResponse();
+                    response.setPlanType("business");
+                    response.setSeatBreakdown(breakdown);
+                    return response;
+                });
+        when(billingClient.getCopilotSeats(TEST_ORG, 100, 1))
+                .thenAnswer(inv -> {
+                    CopilotSeatDto seat = new CopilotSeatDto();
+                    seat.setCreatedAt("2026-01-01T00:00:00Z");
+                    io.github.marutabis5.copilotviewer.infrastructure.github.dto.CopilotSeatsResponse response =
+                            new io.github.marutabis5.copilotviewer.infrastructure.github.dto.CopilotSeatsResponse();
+                    response.setSeats(List.of(seat));
+                    return response;
+                });
+
+        ExecutorService coordinatorExecutor = Executors.newFixedThreadPool(2);
+        ExecutorService leafExecutor = Executors.newFixedThreadPool(2);
+        ExecutorService callers = Executors.newFixedThreadPool(4);
+        try {
+            GitHubApiUsageRepository realRepo = new GitHubApiUsageRepository();
+            setField(realRepo, "billingClient", billingClient);
+            setField(realRepo, "self", realRepo);
+            setField(realRepo, "executorServiceOverride", leafExecutor);
+            setField(realRepo, "clock", fixedClock);
+            setField(realRepo, "maxConcurrencyConfig", Optional.of("1"));
+            invokeMethod(realRepo, "initConcurrency");
+
+            CopilotUsageService isolatedService = new CopilotUsageService();
+            isolatedService.apiRepository = realRepo;
+            isolatedService.org = TEST_ORG;
+            isolatedService.executorServiceOverride = coordinatorExecutor;
+            isolatedService.clock = fixedClock;
+
+            int queryCount = 4;
+            CountDownLatch ready = new CountDownLatch(queryCount);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<CopilotUsageService.OrgCreditPoolPageData>> futures = new ArrayList<>(queryCount);
+            for (int i = 0; i < queryCount; i++) {
+                futures.add(callers.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for concurrent callers");
+                    }
+                    return isolatedService.getOrgCreditPoolPageData(ym);
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            for (int i = 0; i < queryCount; i++) {
+                CopilotUsageService.OrgCreditPoolPageData data = futures.get(i).get(5, TimeUnit.SECONDS);
+                assertThat(data.overview().isPoolCapacityAvailable()).isTrue();
+                assertThat(data.dailyUsageReport().getDailyUsages()).hasSize(3);
+                assertThat(data.dailyUsageReport().getTotalGrossQuantity()).isEqualTo(30.0);
+            }
+        } finally {
+            callers.shutdownNow();
+            coordinatorExecutor.shutdownNow();
+            leafExecutor.shutdownNow();
+        }
     }
 
     // =========================================================================
@@ -564,8 +1064,10 @@ class CopilotUsageServiceTest {
         AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
         service.clock = mutableUtcClock(nowRef);
         YearMonth ym = YearMonth.of(2026, 12);
+        LocalDate cutoff = LocalDate.of(2026, 12, 31);
         MonthlyUsageReport usage = new MonthlyUsageReport(
-                TEST_ORG, "octocat", ym, buildReport("octocat", ym).getDailyUsages(), Instant.EPOCH,
+                TEST_ORG, "octocat", ym, buildReport("octocat", ym).getDailyUsages(),
+                Instant.parse("2027-01-01T00:00:00Z"), cutoff,
                 null, false, BigDecimal.valueOf(1000), BigDecimal.valueOf(200), false, false, true);
 
         when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
@@ -584,6 +1086,28 @@ class CopilotUsageServiceTest {
         assertThat(result.isIncludedCreditsUnavailable()).isFalse();
         assertThat(result.getTotalGrossQuantity()).isEqualTo(100);
         assertThat(result.getUserBudgetCapacityCredits()).isEqualByComparingTo("1000");
+        assertThat(result.getCoverageEndDate()).isEqualTo(cutoff);
+    }
+
+    @Test
+    void findUsage_preservesCoverageEndDateWhenAddingIncludedCredits() {
+        service.clock = Clock.fixed(Instant.parse("2026-12-04T00:00:00Z"), ZoneOffset.UTC);
+        YearMonth ym = YearMonth.of(2026, 12);
+        LocalDate cutoff = LocalDate.of(2026, 12, 3);
+        MonthlyUsageReport usage = new MonthlyUsageReport(
+                TEST_ORG, "octocat", ym, buildReport("octocat", ym).getDailyUsages(),
+                Instant.parse("2026-12-04T00:00:00Z"), cutoff,
+                null, false, null, null, false, false, false);
+
+        when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym)).thenReturn(usage);
+        when(apiRepository.findCopilotBillingInfoForPerUser(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDate(TEST_ORG, "octocat"))
+                .thenReturn(Optional.of(ym.atDay(1)));
+
+        MonthlyUsageReport result = service.findUsage("octocat", ym.toString());
+
+        assertThat(result.getCoverageEndDate()).isEqualTo(cutoff);
     }
 
     @Test
@@ -751,5 +1275,15 @@ class CopilotUsageServiceTest {
                 "credits", 100, 0, 100, 1.0);
         DailyUsage day = new DailyUsage(ym.atDay(1), List.of(item));
         return new MonthlyUsageReport(TEST_ORG, login, ym, List.of(day), Instant.now());
+    }
+
+    private static MonthlyUsageReport buildOrgDailyReport(YearMonth ym) {
+        UsageItem firstModel = new UsageItem("Copilot", "AI Credits", "gpt-4o",
+                "credits", 70, 0, 70, 0.7);
+        UsageItem secondModel = new UsageItem("Copilot", "AI Credits", "gpt-4.1",
+                "credits", 30, 0, 30, 0.3);
+        DailyUsage firstDay = new DailyUsage(ym.atDay(1), List.of(firstModel, secondModel));
+        DailyUsage secondDay = new DailyUsage(ym.atDay(2), List.of(firstModel));
+        return new MonthlyUsageReport(TEST_ORG, "", ym, List.of(firstDay, secondDay), Instant.now());
     }
 }

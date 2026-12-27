@@ -205,6 +205,210 @@ class GitHubApiUsageRepositoryTest {
     }
 
     @Test
+    void findOrgDailyUsage_calls_daily_endpoint_without_login_filter() {
+        AiCreditUsageResponse emptyResp = new AiCreditUsageResponse();
+        AiCreditUsageResponse dataResp = buildResponse(10, 1.0);
+        YearMonth feb2025 = YearMonth.of(2025, 2);
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2025), eq(2), anyInt(), isNull()))
+                .thenReturn(emptyResp);
+        when(billingClient.getAiCreditUsage("org", 2025, 2, 14, null))
+                .thenReturn(dataResp);
+
+        var report = repository.findOrgDailyUsage("org", feb2025);
+
+        assertThat(report.getDailyUsages()).hasSize(1);
+        assertThat(report.getDailyUsages().get(0).getDate().getDayOfMonth()).isEqualTo(14);
+        assertThat(report.getLogin()).isEmpty();
+        verify(billingClient, times(28))
+                .getAiCreditUsage(eq("org"), eq(2025), eq(2), anyInt(), isNull());
+    }
+
+    @Test
+    void findOrgDailyUsage_currentMonthSkipsFutureUtcDays() {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenReturn(new AiCreditUsageResponse());
+
+        var report = repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
+
+        assertThat(report.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 15));
+        verify(billingClient, times(15))
+                .getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull());
+        verify(billingClient, never())
+                .getAiCreditUsage("org", 2026, 12, 16, null);
+        verify(billingClient, never()).getBudgets(anyString(), anyInt(), anyInt(), any(), any());
+    }
+
+    @Test
+    void findOrgDailyUsage_preservesFetchWindowCutoffWhenUtcDateRollsOverMidFetch() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-03T23:59:59Z"));
+        repository.clock = mutableUtcClock(nowRef);
+        repository.maxConcurrencyConfig = Optional.of("1");
+        repository.initConcurrency();
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenAnswer(inv -> {
+                    int day = inv.getArgument(3);
+                    if (day == 2) {
+                        nowRef.set(Instant.parse("2026-12-04T00:00:00Z"));
+                    }
+                    return buildResponse(10, 1.0);
+                });
+
+        var report = repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
+
+        assertThat(report.getDailyUsages()).hasSize(3);
+        assertThat(report.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 3));
+        assertThat(LocalDate.ofInstant(report.getFetchedAt(), ZoneOffset.UTC))
+                .isEqualTo(LocalDate.of(2026, 12, 4));
+    }
+
+    @Test
+    void findOrgDailyUsage_runsInParallelAndRespectsMaxConcurrency() {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-10T00:00:00Z"), ZoneOffset.UTC);
+        repository.maxConcurrencyConfig = Optional.of("3");
+        repository.initConcurrency();
+
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger maxInFlight = new AtomicInteger();
+        CountDownLatch waveFull = new CountDownLatch(3);
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenAnswer(inv -> {
+                    int current = inFlight.incrementAndGet();
+                    maxInFlight.accumulateAndGet(current, Math::max);
+                    try {
+                        waveFull.countDown();
+                        if (!waveFull.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Expected 3 concurrent requests");
+                        }
+                        return new AiCreditUsageResponse();
+                    } finally {
+                        inFlight.decrementAndGet();
+                    }
+                });
+
+        repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
+
+        assertThat(maxInFlight.get()).isEqualTo(3);
+    }
+
+    @Test
+    void findOrgDailyUsage_sortsDailyUsagesAscendingRegardlessOfCompletionOrder() {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
+        repository.maxConcurrencyConfig = Optional.of("6");
+        repository.initConcurrency();
+
+        CountDownLatch day3Done = new CountDownLatch(1);
+        CountDownLatch day2Done = new CountDownLatch(1);
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenAnswer(inv -> {
+                    int day = inv.getArgument(3);
+                    if (day == 2 && !day3Done.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for day 3");
+                    }
+                    if (day == 1 && !day2Done.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for day 2");
+                    }
+                    AiCreditUsageResponse resp = buildResponse(day * 10.0, day * 1.0);
+                    if (day == 3) {
+                        day3Done.countDown();
+                    } else if (day == 2) {
+                        day2Done.countDown();
+                    }
+                    return resp;
+                });
+
+        var report = repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
+
+        assertThat(report.getDailyUsages())
+                .extracting(d -> d.getDate().getDayOfMonth())
+                .containsExactly(1, 2, 3);
+    }
+
+    @Test
+    void findOrgDailyUsage_cancelsRemainingTasksOnError() throws InterruptedException {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-05T00:00:00Z"), ZoneOffset.UTC);
+        repository.maxConcurrencyConfig = Optional.of("6");
+        repository.initConcurrency();
+
+        WebApplicationException forbidden = webAppException(403);
+        CountDownLatch siblingStarted = new CountDownLatch(1);
+        CountDownLatch siblingCancelled = new CountDownLatch(1);
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenAnswer(inv -> {
+                    int day = inv.getArgument(3);
+                    if (day == 1) {
+                        if (!siblingStarted.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Timed out waiting for sibling task to start");
+                        }
+                        throw forbidden;
+                    }
+                    if (day == 2) {
+                        siblingStarted.countDown();
+                    }
+                    try {
+                        new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        if (day == 2) {
+                            siblingCancelled.countDown();
+                        }
+                        Thread.currentThread().interrupt();
+                    }
+                    return new AiCreditUsageResponse();
+                });
+
+        assertThatThrownBy(() -> repository.findOrgDailyUsage("org", YearMonth.of(2026, 12)))
+                .isInstanceOf(GitHubApiException.class)
+                .extracting(e -> ((GitHubApiException) e).getHttpStatus())
+                .isEqualTo(403);
+        assertThat(siblingCancelled.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void findOrgDailyUsage_wrapsProcessingExceptionAsGitHubApiException() {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
+        ProcessingException failure = new ProcessingException("connection reset");
+        lenient().when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenReturn(new AiCreditUsageResponse());
+        when(billingClient.getAiCreditUsage("org", 2026, 12, 1, null))
+                .thenThrow(failure);
+
+        assertThatThrownBy(() -> repository.findOrgDailyUsage("org", YearMonth.of(2026, 12)))
+                .isInstanceOf(GitHubApiException.class)
+                .satisfies(ex -> {
+                    GitHubApiException apiEx = (GitHubApiException) ex;
+                    assertThat(apiEx.getHttpStatus()).isEqualTo(500);
+                    assertThat(apiEx.getSummary()).isEqualTo("GitHub API request failed.");
+                    assertThat(apiEx.getCause()).isSameAs(failure);
+                });
+    }
+
+    @Test
+    void findOrgDailyUsage_wrapsExhaustedRetryAsGitHubApiException() {
+        repository.clock = Clock.fixed(Instant.parse("2026-12-03T00:00:00Z"), ZoneOffset.UTC);
+        WebApplicationException rateLimited = webAppException(429);
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenThrow(rateLimited);
+
+        assertThatThrownBy(() -> repository.findOrgDailyUsage("org", YearMonth.of(2026, 12)))
+                .isInstanceOf(GitHubApiException.class)
+                .extracting(e -> ((GitHubApiException) e).getHttpStatus())
+                .isEqualTo(429);
+    }
+
+    @Test
+    void formatTarget_omitsLoginWhenNullOrBlank() {
+        assertThat(GitHubApiUsageRepository.formatTarget("my-org", null)).isEqualTo("my-org");
+        assertThat(GitHubApiUsageRepository.formatTarget("my-org", "")).isEqualTo("my-org");
+        assertThat(GitHubApiUsageRepository.formatTarget("my-org", "   ")).isEqualTo("my-org");
+        assertThat(GitHubApiUsageRepository.formatTarget("my-org", "alice")).isEqualTo("my-org/alice");
+    }
+
+    @Test
     void findOrgCreditPoolUsage_maps_matching_organization_ai_credit_budget() {
         when(billingClient.getAiCreditUsage("org", 2026, 9, null))
                 .thenReturn(buildResponse(12, 6.0));

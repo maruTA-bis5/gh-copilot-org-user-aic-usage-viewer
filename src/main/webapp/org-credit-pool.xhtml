@@ -14,6 +14,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Org Credit Pool Overview</title>
     <h:outputStylesheet library="css" name="style.css"/>
+    <h:outputScript library="js" name="usage-trend-chart.js"/>
 </h:head>
 <h:body>
     <div class="main-card">
@@ -173,6 +174,47 @@
                         </div>
 
                     </p:panel>
+
+                    <h:form id="orgChartForm">
+                        <p:ajaxExceptionHandler type="jakarta.faces.application.ViewExpiredException"
+                                                onexception="window.location.assign(window.location.href);" />
+                        <p:panel header="Usage Trend" style="margin-top:1.5rem;">
+                            <p:outputPanel id="orgChartPanel">
+                                <ui:fragment rendered="#{orgCreditPoolBean.chartUnavailable}">
+                                    <p:outputLabel value="Usage trend chart is unavailable. #{orgCreditPoolBean.chartErrorMessage}"
+                                                   style="color:#6c757d;" />
+                                </ui:fragment>
+
+                                <ui:fragment rendered="#{not orgCreditPoolBean.chartUnavailable}">
+                                    <div class="chart-controls">
+                                        <div class="chart-control-group">
+                                            <p:outputLabel for="chartSeries" value="Group by:" />
+                                            <p:selectOneButton id="chartSeries" value="#{orgCreditPoolBean.chartSeries}" unselectable="false">
+                                                <f:selectItem itemLabel="Org-wide" itemValue="org-wide" />
+                                                <f:selectItem itemLabel="Model" itemValue="model" />
+                                                <p:ajax process="@this" update="orgChartPanel" />
+                                            </p:selectOneButton>
+                                        </div>
+
+                                        <div class="chart-control-group">
+                                            <p:outputLabel for="chartMode" value="Mode:" />
+                                            <p:selectOneButton id="chartMode" value="#{orgCreditPoolBean.chartMode}" unselectable="false">
+                                                <f:selectItem itemLabel="Daily" itemValue="per-day" />
+                                                <f:selectItem itemLabel="Cumulative" itemValue="cumulative" />
+                                                <p:ajax process="@this" update="orgChartPanel" />
+                                            </p:selectOneButton>
+                                        </div>
+                                    </div>
+
+                                    <div class="chart-container">
+                                        <p:chart id="orgUsageTrendChart"
+                                                 value="#{orgCreditPoolBean.usageChartJson}"
+                                                 extender="usageTrendChartExtender" />
+                                    </div>
+                                </ui:fragment>
+                            </p:outputPanel>
+                        </p:panel>
+                    </h:form>
                 </ui:fragment>
 
             </p:outputPanel>

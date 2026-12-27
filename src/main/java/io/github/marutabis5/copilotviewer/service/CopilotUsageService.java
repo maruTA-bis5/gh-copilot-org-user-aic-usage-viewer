@@ -15,6 +15,7 @@ import org.jboss.logging.Logger;
 
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -137,17 +138,14 @@ public class CopilotUsageService {
                         ex, "Unexpected error while fetching usage data");
             } finally {
                 if (!completedNormally) {
-                    for (Future<?> future : futures) {
-                        if (!future.isDone()) {
-                            future.cancel(true);
-                        }
-                    }
+                    cancelPending(futures);
                 }
             }
 
             if (!ym.equals(currentYearMonth())) {
                 return new MonthlyUsageReport(usageReport.getOrg(), usageReport.getLogin(), usageReport.getYearMonth(),
                         usageReport.getDailyUsages(), usageReport.getFetchedAt(),
+                        usageReport.getCoverageEndDate(),
                         null, false,
                         usageReport.getUserBudgetCapacityCredits(),
                         usageReport.getUserBudgetConsumedCredits(),
@@ -162,6 +160,7 @@ public class CopilotUsageService {
             }
             return new MonthlyUsageReport(usageReport.getOrg(), usageReport.getLogin(), usageReport.getYearMonth(),
                     usageReport.getDailyUsages(), usageReport.getFetchedAt(),
+                    usageReport.getCoverageEndDate(),
                     includedCredits.orElse(null), includedCredits.isEmpty(),
                     usageReport.getUserBudgetCapacityCredits(),
                     usageReport.getUserBudgetConsumedCredits(),
@@ -197,8 +196,157 @@ public class CopilotUsageService {
         }
     }
 
+    private static void cancelPending(List<? extends Future<?>> futures) {
+        for (Future<?> future : futures) {
+            if (!future.isDone()) {
+                future.cancel(true);
+            }
+        }
+    }
+
     private YearMonth currentYearMonth() {
         return YearMonth.now(clock.withZone(ZoneOffset.UTC));
+    }
+
+    /**
+     * Combined result for the Organization Credit Pool Overview page.
+     *
+     * @param overview         aggregated organization credit pool overview
+     * @param dailyUsageReport day-by-day organization-wide AI credit usage report,
+     *                         or {@code null} when only the chart fetch failed
+     * @param chartErrorDetail safe user-facing detail when the chart fetch failed,
+     *                         or {@code null} when daily usage succeeded
+     */
+    public record OrgCreditPoolPageData(
+            OrgCreditPoolOverview overview,
+            MonthlyUsageReport dailyUsageReport,
+            String chartErrorDetail) {
+
+        /**
+         * Convenience constructor for successful overview and daily-usage fetches.
+         *
+         * @param overview         aggregated organization credit pool overview
+         * @param dailyUsageReport day-by-day organization-wide AI credit usage report
+         */
+        public OrgCreditPoolPageData(
+                OrgCreditPoolOverview overview,
+                MonthlyUsageReport dailyUsageReport) {
+            this(overview, dailyUsageReport, null);
+        }
+
+        /**
+         * Returns {@code true} when daily usage chart data could not be loaded.
+         *
+         * @return {@code true} if {@code dailyUsageReport} is unavailable
+         */
+        public boolean isChartUnavailable() {
+            return dailyUsageReport == null;
+        }
+    }
+
+    /**
+     * Fetches the organization credit pool overview and day-by-day org-wide usage in parallel
+     * on the coordinator executor.
+     *
+     * <p>Billing info and plan type are validated before fanning out parallel requests so an
+     * invalid or unavailable subscription never triggers wasted daily-usage API calls.
+     * If the overview fails, the sibling daily-usage task is cancelled immediately and the
+     * overview error is rethrown. If the overview succeeds and only the daily-usage (chart)
+     * fetch fails with a non-fatal exception, the overview is preserved and returned with
+     * {@code dailyUsageReport == null} and a safe {@code chartErrorDetail}. Errors and
+     * cancellations are always propagated.</p>
+     *
+     * @param yearMonth target year-month
+     * @return non-null {@link OrgCreditPoolPageData}
+     * @throws ValidationException if the yearMonth input fails validation
+     * @throws GitHubApiException  if billing validation or the overview API call fails
+     */
+    public OrgCreditPoolPageData getOrgCreditPoolPageData(YearMonth yearMonth) {
+        YearMonth ym = validateYearMonth(yearMonth, currentYearMonth());
+        String orgValue = validateOrg(org);
+        UsageRepository repository = selectRepository(ym);
+
+        LOG.infof("Org credit pool page query started: org=%s, yearMonth=%s", orgValue, ym);
+        long startNs = System.nanoTime();
+        CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
+
+        OrgCreditPoolPageData pageData = executeWithExecutor(executor -> {
+            CompletionService<Object> completionService = new ExecutorCompletionService<>(executor);
+            List<Future<Object>> futures = new ArrayList<>(2);
+            Future<Object> overviewFuture = null;
+
+            OrgCreditPoolOverview overview = null;
+            MonthlyUsageReport dailyUsage = null;
+            Throwable dailyUsageFailure = null;
+            boolean completedNormally = false;
+            try {
+                overviewFuture = completionService.submit(() ->
+                        fetchOrgCreditPoolOverview(orgValue, ym, billingInfo, startNs));
+                futures.add(overviewFuture);
+                futures.add(completionService.submit(() ->
+                        fetchOrgDailyUsage(repository, orgValue, ym)));
+
+                for (int completed = 0; completed < futures.size(); completed++) {
+                    Future<Object> finished = completionService.take();
+                    if (finished == overviewFuture) {
+                        overview = (OrgCreditPoolOverview) finished.get();
+                    } else {
+                        try {
+                            dailyUsage = (MonthlyUsageReport) finished.get();
+                        } catch (ExecutionException ex) {
+                            Throwable cause = GitHubApiUsageRepository.unwrapCause(ex);
+                            if (cause instanceof Error error) {
+                                throw error;
+                            }
+                            if (cause instanceof CancellationException ce) {
+                                throw ce;
+                            }
+                            dailyUsageFailure = cause;
+                        }
+                    }
+                }
+                completedNormally = true;
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Org credit pool page query was interrupted");
+            } catch (ExecutionException ex) {
+                GitHubApiUsageRepository.rethrowUnwrapped(
+                        ex, "Unexpected error while fetching org credit pool data");
+            } finally {
+                if (!completedNormally) {
+                    cancelPending(futures);
+                }
+            }
+
+            if (dailyUsageFailure != null) {
+                if (dailyUsageFailure instanceof GitHubApiException apiEx) {
+                    LOG.warnf("Org daily usage chart fetch failed while preserving overview: "
+                                    + "org=%s, yearMonth=%s, HTTP %d: %s",
+                            orgValue, ym, apiEx.getHttpStatus(), apiEx.getSummary());
+                    return new OrgCreditPoolPageData(overview, null,
+                            "GitHub API Error (HTTP %d): %s".formatted(
+                                    apiEx.getHttpStatus(), apiEx.getSummary()));
+                }
+                LOG.warnf(dailyUsageFailure,
+                        "Unexpected error fetching org daily usage chart while preserving overview: "
+                                + "org=%s, yearMonth=%s",
+                        orgValue, ym);
+                return new OrgCreditPoolPageData(overview, null,
+                        "An unexpected error occurred while loading daily usage data.");
+            }
+
+            return new OrgCreditPoolPageData(overview, dailyUsage, null);
+        });
+
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000;
+        LOG.infof("Org credit pool page query completed: org=%s, yearMonth=%s, "
+                        + "activeDays=%s, elapsedMs=%d",
+                orgValue, ym,
+                pageData.dailyUsageReport() != null
+                        ? pageData.dailyUsageReport().getDailyUsages().size()
+                        : "unavailable",
+                elapsedMs);
+        return pageData;
     }
 
     /**
@@ -211,19 +359,28 @@ public class CopilotUsageService {
      * @throws GitHubApiException   if any upstream API call fails after all retries
      */
     public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth) {
-        YearMonth ym    = validateYearMonth(yearMonth);
+        YearMonth ym = validateYearMonth(yearMonth, currentYearMonth());
         String orgValue = validateOrg(org);
-
         LOG.infof("Org credit pool query started: org=%s, yearMonth=%s", orgValue, ym);
         long startNs = System.nanoTime();
-
         CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
+        return fetchOrgCreditPoolOverview(orgValue, ym, billingInfo, startNs);
+    }
+
+    private OrgCreditPoolOverview fetchOrgCreditPoolOverview(
+            String orgValue, YearMonth ym, CopilotBillingInfo billingInfo, long startNs) {
         BigDecimal poolCapacity = null;
-        if (ym.equals(YearMonth.now(ZoneOffset.UTC))) {
-            poolCapacity = apiRepository.findCopilotSeatAssignmentDates(orgValue).stream()
-                    .map(date -> PoolCapacityCalculator.calculateSeatCredits(
-                            billingInfo.getPlanType(), date, ym))
-                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+        // Recheck UTC month after billing and seat calls so a midnight rollover never
+        // turns current seat assignments into historical pool capacity.
+        if (ym.equals(currentYearMonth())) {
+            List<LocalDate> seatAssignmentDates =
+                    apiRepository.findCopilotSeatAssignmentDates(orgValue);
+            if (ym.equals(currentYearMonth())) {
+                poolCapacity = seatAssignmentDates.stream()
+                        .map(date -> PoolCapacityCalculator.calculateSeatCredits(
+                                billingInfo.getPlanType(), date, ym))
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
+            }
         }
 
         OrgCreditPoolOverview rawOverview = apiRepository.findOrgCreditPoolUsage(orgValue, ym);
@@ -251,6 +408,35 @@ public class CopilotUsageService {
                 elapsedMs);
 
         return overview;
+    }
+
+    /**
+     * Fetches day-by-day org-wide AI credit usage for the requested month.
+     *
+     * @param yearMonth target year-month
+     * @return non-null {@link MonthlyUsageReport}
+     * @throws ValidationException  if the yearMonth input fails validation
+     * @throws GitHubApiException   if the upstream API call fails after all retries
+     */
+    public MonthlyUsageReport getOrgDailyUsage(YearMonth yearMonth) {
+        YearMonth ym = validateYearMonth(yearMonth, currentYearMonth());
+        String orgValue = validateOrg(org);
+        UsageRepository repository = selectRepository(ym);
+        return fetchOrgDailyUsage(repository, orgValue, ym);
+    }
+
+    private MonthlyUsageReport fetchOrgDailyUsage(
+            UsageRepository repository, String orgValue, YearMonth ym) {
+        LOG.infof("Org daily usage query started: org=%s, yearMonth=%s", orgValue, ym);
+        long startNs = System.nanoTime();
+
+        MonthlyUsageReport report = repository.findOrgDailyUsage(orgValue, ym);
+
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000;
+        LOG.infof("Org daily usage query completed: org=%s, yearMonth=%s, activeDays=%d, totalGrossQuantity=%.4f, elapsedMs=%d",
+                orgValue, ym, report.getDailyUsages().size(), report.getTotalGrossQuantity(), elapsedMs);
+
+        return report;
     }
 
     // -------------------------------------------------------------------------
@@ -318,10 +504,13 @@ public class CopilotUsageService {
     }
 
     static YearMonth validateYearMonth(YearMonth ym) {
+        return validateYearMonth(ym, YearMonth.now(ZoneOffset.UTC));
+    }
+
+    static YearMonth validateYearMonth(YearMonth ym, YearMonth currentMonth) {
         if (ym == null) {
             throw new ValidationException("Year-month must not be empty.");
         }
-        YearMonth currentMonth = YearMonth.now(ZoneOffset.UTC);
         if (ym.isAfter(currentMonth)) {
             throw new ValidationException(
                     "Future months are not allowed. "
