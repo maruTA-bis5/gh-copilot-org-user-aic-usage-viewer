@@ -13,6 +13,7 @@ import jakarta.inject.Named;
 import org.jboss.logging.Logger;
 
 import java.io.Serializable;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -78,6 +79,13 @@ public class UsageBean implements Serializable {
 
         try {
             report = usageService.findUsage(login, yearMonth.toString());
+            if (report.isIncludedCreditsUnavailable()) {
+                ctx.addMessage(null, new FacesMessage(
+                        FacesMessage.SEVERITY_WARN,
+                        "Seat included credits unavailable",
+                        "Copilot billing information could not be retrieved. "
+                                + "Check the subscription and API access permissions."));
+            }
         } catch (ValidationException e) {
             ctx.addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_WARN,
@@ -116,18 +124,37 @@ public class UsageBean implements Serializable {
 
     /** {@code true} when the report has data to display. */
     public boolean isHasData() {
-        return report != null && !report.isEmpty();
+        return report != null && (!report.isEmpty() || report.getIncludedCredits() != null
+                || report.isIncludedCreditsUnavailable());
     }
 
+    /** {@code true} when the report covers the current UTC month. */
+    public boolean isCurrentMonth() {
+        return report != null && report.getYearMonth().equals(YearMonth.from(todayUtc()));
+    }
+
+    LocalDate todayUtc() {
+        return LocalDate.now(ZoneOffset.UTC);
+    }
+
+    /**
+     * Builds the Chart.js 4 configuration JSON for the user's daily or cumulative usage trend
+     * across every calendar day in the reported month (capped at today UTC for the current month).
+     *
+     * @return Chart.js 4 JSON string, or an empty string when no report is loaded
+     */
     public String getUsageChartJson() {
         if (report == null) {
             return "";
         }
+        LocalDate today = todayUtc();
         boolean cumulative = MODE_CUMULATIVE.equals(chartMode);
         if (SERIES_MODEL.equals(chartSeries)) {
-            return CHART_JSON_BUILDER.buildPerModelSeries(report.getDailyUsages(), cumulative);
+            return CHART_JSON_BUILDER.buildPerModelSeries(
+                    report.getYearMonth(), today, report.getDailyUsages(), cumulative);
         }
-        return CHART_JSON_BUILDER.buildSingleTotalSeries(report.getDailyUsages(), report.getLogin(), cumulative);
+        return CHART_JSON_BUILDER.buildSingleTotalSeries(
+                report.getYearMonth(), today, report.getDailyUsages(), report.getLogin(), cumulative);
     }
 
     // =========================================================================
@@ -142,12 +169,34 @@ public class UsageBean implements Serializable {
 
     public MonthlyUsageReport getReport() { return report; }
 
+    /**
+     * Returns the selected chart series grouping ({@code "user"} or {@code "model"}).
+     *
+     * @return active series grouping
+     */
     public String getChartSeries() { return chartSeries; }
+
+    /**
+     * Updates the chart series grouping, falling back to {@code "user"} for unknown or null values.
+     *
+     * @param chartSeries requested series grouping
+     */
     public void setChartSeries(String chartSeries) {
         this.chartSeries = SERIES_MODEL.equals(chartSeries) ? SERIES_MODEL : SERIES_USER;
     }
 
+    /**
+     * Returns the selected chart aggregation mode ({@code "per-day"} or {@code "cumulative"}).
+     *
+     * @return active aggregation mode
+     */
     public String getChartMode() { return chartMode; }
+
+    /**
+     * Updates the chart aggregation mode, falling back to {@code "per-day"} for unknown or null values.
+     *
+     * @param chartMode requested aggregation mode
+     */
     public void setChartMode(String chartMode) {
         this.chartMode = MODE_CUMULATIVE.equals(chartMode) ? MODE_CUMULATIVE : MODE_PER_DAY;
     }

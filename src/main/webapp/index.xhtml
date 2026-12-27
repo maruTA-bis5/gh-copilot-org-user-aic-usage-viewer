@@ -30,7 +30,7 @@
 		</p:messages>
 
                 <p:panelGrid columns="2" styleClass="ui-panelgrid-blank"
-                             columnClasses="ui-grid-col-3,ui-grid-col-9"
+                             columnClasses="ui-grid-col-4,ui-grid-col-8"
                              style="margin-bottom:1rem;">
 
                     <p:outputLabel for="login" value="GitHub Login:" />
@@ -97,30 +97,91 @@
                             <div class="summary-card">
                                 <div class="value">
                                     <h:outputText value="#{usageBean.report.totalGrossQuantity}">
-                                        <f:convertNumber maxFractionDigits="2" groupingUsed="true" />
+                                        <f:convertNumber minFractionDigits="2" maxFractionDigits="2" groupingUsed="true" />
                                     </h:outputText>
                                 </div>
                                 <div class="label">Total Credits (gross)</div>
                             </div>
+                            <ui:fragment rendered="#{usageBean.report.includedCredits ne null or usageBean.report.includedCreditsUnavailable}">
+                                <div class="summary-card">
+                                    <div class="value">
+                                        <h:outputText value="Unavailable"
+                                                      rendered="#{usageBean.report.includedCreditsUnavailable}" />
+                                        <h:outputText value="#{usageBean.report.includedCredits}"
+                                                      rendered="#{usageBean.report.includedCredits ne null}">
+                                            <f:convertNumber minFractionDigits="2" maxFractionDigits="2" groupingUsed="true" />
+                                        </h:outputText>
+                                    </div>
+                                    <div class="label">Seat Included Credits (credits)</div>
+                                </div>
+                            </ui:fragment>
                             <div class="summary-card">
                                 <div class="value">
                                     <h:outputText value="#{usageBean.report.totalDiscountQuantity}">
-                                        <f:convertNumber maxFractionDigits="2" groupingUsed="true" />
+                                        <f:convertNumber minFractionDigits="2" maxFractionDigits="2" groupingUsed="true" />
                                     </h:outputText>
                                 </div>
-                                <div class="label">Total Included Credits</div>
+                                <div class="label">Included Credits Used</div>
                             </div>
                             <div class="summary-card">
                                 <div class="value">
                                     <h:outputText value="#{usageBean.report.totalNetAmount}">
-                                        <f:convertNumber type="currency" currencySymbol="$" maxFractionDigits="4" />
+                                        <f:convertNumber type="currency" currencySymbol="$" minFractionDigits="2" maxFractionDigits="2" />
                                     </h:outputText>
                                 </div>
                                 <div class="label">Total Additional Amount</div>
                             </div>
                         </div>
+                    </p:panel>
 
-                        <p:outputPanel id="usageChartPanel" style="margin-top:1.25rem;">
+                    <p:panel header="Applicable Budget Summary" style="margin-top:1.5rem;"
+                             rendered="#{usageBean.currentMonth and (usageBean.report.userBudgetSet or usageBean.report.userBudgetLookupUnavailable)}">
+                            <div class="summary-grid">
+                                <div class="summary-card">
+                                    <div class="value">
+                                        <ui:fragment rendered="#{usageBean.report.userBudgetSet}">
+                                            <h:outputText value="#{usageBean.report.userBudgetCapacityCredits}">
+                                                <f:convertNumber minFractionDigits="2" maxFractionDigits="2" groupingUsed="true" />
+                                            </h:outputText>
+                                        </ui:fragment>
+                                        <ui:fragment rendered="#{usageBean.report.userBudgetLookupUnavailable}">
+                                            Not Available
+                                        </ui:fragment>
+                                    </div>
+                                    <div class="label">
+                                        <ui:fragment rendered="#{usageBean.report.userBudgetLookupUnavailable}">
+                                            Applicable Budget Capacity (AI credits)
+                                        </ui:fragment>
+                                        <ui:fragment rendered="#{not usageBean.report.userBudgetLookupUnavailable and usageBean.report.universalBudget}">
+                                            Universal Budget Capacity (AI credits)
+                                        </ui:fragment>
+                                        <ui:fragment rendered="#{not usageBean.report.userBudgetLookupUnavailable and not usageBean.report.universalBudget}">
+                                            User Budget Capacity (AI credits)
+                                        </ui:fragment>
+                                    </div>
+                                </div>
+                                <ui:fragment rendered="#{usageBean.report.userBudgetSet}">
+                                    <div class="summary-card">
+                                        <div class="value">
+                                            <h:outputText value="#{usageBean.report.remainingUserBudgetCredits}">
+                                                <f:convertNumber minFractionDigits="2" maxFractionDigits="2" groupingUsed="true" />
+                                            </h:outputText>
+                                        </div>
+                                        <div class="label">Remaining Credits</div>
+                                    </div>
+                                </ui:fragment>
+                            </div>
+                            <h:outputText value="Blocked: the budget does not allow further AI-credit usage."
+                                          rendered="#{usageBean.report.userBudgetBlocked}"
+                                          styleClass="ui-message-error" />
+                            <p:progressBar value="#{usageBean.report.userBudgetUsageRatePercent}"
+                                           labelTemplate="{value}%"
+                                           rendered="#{usageBean.report.userBudgetSet}"
+                                           style="margin-bottom:1rem;" />
+                    </p:panel>
+
+                    <p:panel header="Usage Trend" style="margin-top:1.5rem;">
+                        <p:outputPanel id="usageChartPanel">
                             <p:panelGrid columns="2" styleClass="ui-panelgrid-blank chart-controls"
                                          columnClasses="ui-grid-col-3,ui-grid-col-9">
                                 <p:outputLabel for="chartSeries" value="Series:" />
@@ -142,7 +203,9 @@
                                 <p:chart id="usageTrendChart" value="#{usageBean.usageChartJson}" />
                             </div>
                         </p:outputPanel>
+                    </p:panel>
 
+                    <p:panel header="Daily Breakdown" style="margin-top:1.5rem;">
                         <!-- Daily breakdown table -->
                         <p:dataTable value="#{usageBean.report.dailyUsages}"
                                      var="day"
@@ -152,8 +215,6 @@
                                      rowKey="#{day.date}"
                                      style="width:100%;">
 
-                            <f:facet name="header">Daily Breakdown</f:facet>
-
                             <p:column headerText="Date" sortBy="#{day.date}" style="width:120px;">
                                 <h:outputText value="#{day.date}" />
                             </p:column>
@@ -162,7 +223,7 @@
                                       sortBy="#{day.totalGrossQuantity}"
                                       style="width:130px; text-align:right;">
                                 <h:outputText value="#{day.totalGrossQuantity}">
-                                    <f:convertNumber maxFractionDigits="4" groupingUsed="true" />
+                                    <f:convertNumber minFractionDigits="2" maxFractionDigits="2" groupingUsed="true" />
                                 </h:outputText>
                             </p:column>
 
@@ -170,7 +231,7 @@
                                       sortBy="#{day.totalNetAmount}"
                                       style="width:140px; text-align:right;">
                                 <h:outputText value="#{day.totalNetAmount}">
-                                    <f:convertNumber type="currency" currencySymbol="$" maxFractionDigits="4" />
+                                    <f:convertNumber type="currency" currencySymbol="$" minFractionDigits="2" maxFractionDigits="2" />
                                 </h:outputText>
                             </p:column>
 
@@ -197,22 +258,22 @@
                                     </p:column>
                                     <p:column headerText="Gross Qty" style="width:110px; text-align:right;">
                                         <h:outputText value="#{item.grossQuantity}">
-                                            <f:convertNumber maxFractionDigits="4" />
+                                            <f:convertNumber minFractionDigits="2" maxFractionDigits="2" />
                                         </h:outputText>
                                     </p:column>
                                     <p:column headerText="Discount" style="width:100px; text-align:right;">
                                         <h:outputText value="#{item.discountQuantity}">
-                                            <f:convertNumber maxFractionDigits="4" />
+                                            <f:convertNumber minFractionDigits="2" maxFractionDigits="2" />
                                         </h:outputText>
                                     </p:column>
                                     <p:column headerText="Additional Qty"  style="width:100px; text-align:right;">
                                         <h:outputText value="#{item.netQuantity}">
-                                            <f:convertNumber maxFractionDigits="4" />
+                                            <f:convertNumber minFractionDigits="2" maxFractionDigits="2" />
                                         </h:outputText>
                                     </p:column>
                                     <p:column headerText="Additional Amt ($)" style="width:120px; text-align:right;">
                                         <h:outputText value="#{item.netAmount}">
-                                            <f:convertNumber type="currency" currencySymbol="$" maxFractionDigits="4" />
+                                            <f:convertNumber type="currency" currencySymbol="$" minFractionDigits="2" maxFractionDigits="2" />
                                         </h:outputText>
                                     </p:column>
                                 </p:dataTable>

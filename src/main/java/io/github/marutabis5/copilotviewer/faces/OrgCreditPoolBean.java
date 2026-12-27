@@ -15,6 +15,7 @@ import jakarta.inject.Named;
 import org.jboss.logging.Logger;
 
 import java.io.Serializable;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -66,7 +67,7 @@ public class OrgCreditPoolBean implements Serializable {
     /** Restores state from URL params and loads overview on initial GET. */
     public void restoreFromParams() {
         if (yearMonth == null) {
-            yearMonth = YearMonth.now(ZoneOffset.UTC);
+            yearMonth = currentUtcMonth();
         }
         loadOverview();
     }
@@ -91,9 +92,28 @@ public class OrgCreditPoolBean implements Serializable {
         return creditPool != null;
     }
 
-    /** {@code true} when the overview loaded but the pool capacity is zero (no seats/plan). */
+    /** {@code true} when a current-month overview has a calculated pool capacity. */
+    public boolean isCapacityAvailable() {
+        return creditPool != null && creditPool.isPoolCapacityAvailable()
+                && yearMonth != null && yearMonth.equals(currentUtcMonth());
+    }
+
+    /**
+     * {@code true} when the current-month overview has zero included capacity and no additional budget.
+     */
     public boolean isNoData() {
-        return creditPool != null && creditPool.getTotalPoolCapacity().signum() == 0;
+        return creditPool != null
+                && isCapacityAvailable()
+                && creditPool.getTotalPoolCapacity().signum() == 0
+                && !creditPool.isAdditionalBudgetSet();
+    }
+
+    LocalDate todayUtc() {
+        return LocalDate.now(ZoneOffset.UTC);
+    }
+
+    YearMonth currentUtcMonth() {
+        return YearMonth.from(todayUtc());
     }
 
     /** {@code true} when the last load attempt produced an error. */
@@ -101,15 +121,25 @@ public class OrgCreditPoolBean implements Serializable {
         return error;
     }
 
+    /**
+     * Builds the Chart.js 4 configuration JSON for the organization's daily or cumulative usage
+     * trend across every calendar day in the reported month (capped at today UTC for the current month).
+     *
+     * @return Chart.js 4 JSON string, or an empty string when overview or daily usage is not loaded
+     */
     public String getUsageChartJson() {
         if (dailyUsageReport == null || creditPool == null) {
             return "";
         }
+        LocalDate today = todayUtc();
         boolean cumulative = MODE_CUMULATIVE.equals(chartMode);
         if (SERIES_MODEL.equals(chartSeries)) {
-            return CHART_JSON_BUILDER.buildPerModelSeries(dailyUsageReport.getDailyUsages(), cumulative);
+            return CHART_JSON_BUILDER.buildPerModelSeries(
+                    dailyUsageReport.getYearMonth(), today, dailyUsageReport.getDailyUsages(), cumulative);
         }
         return CHART_JSON_BUILDER.buildSingleTotalSeries(
+                dailyUsageReport.getYearMonth(),
+                today,
                 dailyUsageReport.getDailyUsages(),
                 creditPool.getOrg(),
                 cumulative);
@@ -124,12 +154,34 @@ public class OrgCreditPoolBean implements Serializable {
 
     public OrgCreditPoolOverview getCreditPool() { return creditPool; }
 
+    /**
+     * Returns the selected chart series grouping ({@code "org-wide"} or {@code "model"}).
+     *
+     * @return active series grouping
+     */
     public String getChartSeries() { return chartSeries; }
+
+    /**
+     * Updates the chart series grouping, falling back to {@code "org-wide"} for unknown or null values.
+     *
+     * @param chartSeries requested series grouping
+     */
     public void setChartSeries(String chartSeries) {
         this.chartSeries = SERIES_MODEL.equals(chartSeries) ? SERIES_MODEL : SERIES_ORG_WIDE;
     }
 
+    /**
+     * Returns the selected chart aggregation mode ({@code "per-day"} or {@code "cumulative"}).
+     *
+     * @return active aggregation mode
+     */
     public String getChartMode() { return chartMode; }
+
+    /**
+     * Updates the chart aggregation mode, falling back to {@code "per-day"} for unknown or null values.
+     *
+     * @param chartMode requested aggregation mode
+     */
     public void setChartMode(String chartMode) {
         this.chartMode = MODE_CUMULATIVE.equals(chartMode) ? MODE_CUMULATIVE : MODE_PER_DAY;
     }
@@ -139,19 +191,18 @@ public class OrgCreditPoolBean implements Serializable {
     // =========================================================================
 
     private void loadOverview() {
-        FacesContext ctx = FacesContext.getCurrentInstance();
         creditPool = null;
         dailyUsageReport = null;
         error = false;
 
         try {
-            OrgCreditPoolOverview loadedOverview = usageService.getOrgCreditPoolOverview(yearMonth);
-            MonthlyUsageReport loadedDailyUsageReport = usageService.getOrgDailyUsage(yearMonth);
-            creditPool = loadedOverview;
-            dailyUsageReport = loadedDailyUsageReport;
+            CopilotUsageService.OrgCreditPoolPageData pageData =
+                    usageService.getOrgCreditPoolPageData(yearMonth);
+            creditPool = pageData.overview();
+            dailyUsageReport = pageData.dailyUsageReport();
         } catch (ValidationException e) {
             error = true;
-            ctx.addMessage(null, new FacesMessage(
+            FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_WARN,
                     "Invalid input",
                     e.getMessage()));
@@ -159,14 +210,14 @@ public class OrgCreditPoolBean implements Serializable {
             error = true;
             LOG.warnf("GitHub API error for org credit pool month=%s: HTTP %d – %s",
                     yearMonth, e.getHttpStatus(), e.getSummary());
-            ctx.addMessage(null, new FacesMessage(
+            FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_ERROR,
                     "GitHub API Error (HTTP %d)".formatted(e.getHttpStatus()),
                     e.getSummary()));
         } catch (Exception e) {
             error = true;
             LOG.errorf(e, "Unexpected error fetching org credit pool for month=%s", yearMonth);
-            ctx.addMessage(null, new FacesMessage(
+            FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_FATAL,
                     "Unexpected error",
                     "An unexpected error occurred. Please contact the administrator."));
