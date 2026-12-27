@@ -5,7 +5,10 @@ import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
+import jakarta.faces.application.FacesMessage;
+import jakarta.faces.context.FacesContext;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -14,7 +17,10 @@ import java.time.YearMonth;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class OrgCreditPoolBeanTest {
@@ -116,25 +122,28 @@ class OrgCreditPoolBeanTest {
     }
 
     @Test
-    void usageChartJson_usesUtcCutoffAndSwitchesSeriesAndMode() {
-        LocalDate shortToday = LocalDate.of(2026, 8, 3);
-        YearMonth month = YearMonth.from(shortToday);
+    void usageChartJson_usesReportCoverageEndDateEvenAfterUtcDateAdvances() {
+        YearMonth month = YearMonth.of(2026, 8);
+        LocalDate fetchedCutoff = LocalDate.of(2026, 8, 3);
         DailyUsage day1 = new DailyUsage(month.atDay(1), List.of(
                 new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 12, 0, 12, 1.2),
                 new UsageItem("Copilot", "AI Credits", "gpt-4.1", "credits", 3, 0, 3, 0.3)));
         MonthlyUsageReport dailyReport = new MonthlyUsageReport(
-                "test-org", "", month, List.of(day1), Instant.EPOCH);
+                "test-org", "", month, List.of(day1), Instant.parse("2026-08-03T23:59:59Z"),
+                fetchedCutoff, null, false, null, null, false, false, false);
 
         CopilotUsageService usageService = mock(CopilotUsageService.class);
         when(usageService.getOrgCreditPoolPageData(month))
                 .thenReturn(pageData(overview(month, BigDecimal.TEN), dailyReport));
 
-        OrgCreditPoolBean bean = beanWithFixedToday(shortToday);
+        // Simulate toggling after UTC midnight rollover to Aug 4.
+        OrgCreditPoolBean bean = beanWithFixedToday(LocalDate.of(2026, 8, 4));
         bean.usageService = usageService;
         bean.restoreFromParams();
 
         assertThat(bean.getUsageChartJson())
                 .contains("\"labels\":[\"2026-08-01\",\"2026-08-02\",\"2026-08-03\"]")
+                .doesNotContain("2026-08-04")
                 .contains("\"label\":\"test-org\"")
                 .contains("\"data\":[15.0,0.0,0.0]")
                 .contains("\"stacked\":false");
@@ -142,6 +151,8 @@ class OrgCreditPoolBeanTest {
         bean.setChartSeries("model");
         bean.setChartMode("cumulative");
         assertThat(bean.getUsageChartJson())
+                .contains("\"labels\":[\"2026-08-01\",\"2026-08-02\",\"2026-08-03\"]")
+                .doesNotContain("2026-08-04")
                 .contains("\"label\":\"gpt-4.1\"")
                 .contains("\"data\":[3.0,3.0,3.0]")
                 .contains("\"label\":\"gpt-4o\"")
@@ -155,7 +166,7 @@ class OrgCreditPoolBeanTest {
         YearMonth month = YearMonth.from(shortToday);
         CopilotUsageService usageService = mock(CopilotUsageService.class);
         when(usageService.getOrgCreditPoolPageData(month))
-                .thenReturn(pageData(overview(month, BigDecimal.TEN), emptyReport(month)));
+                .thenReturn(pageData(overview(month, BigDecimal.TEN), emptyReport(month, shortToday)));
 
         OrgCreditPoolBean bean = beanWithFixedToday(shortToday);
         bean.usageService = usageService;
@@ -172,6 +183,41 @@ class OrgCreditPoolBeanTest {
                 .doesNotContain("\"datasets\":");
     }
 
+    @Test
+    void chartFailure_preservesOverviewShowsWarningAndRecoversOnRefresh() {
+        LocalDate shortToday = LocalDate.of(2026, 8, 3);
+        YearMonth month = YearMonth.from(shortToday);
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolPageData(month))
+                .thenReturn(new CopilotUsageService.OrgCreditPoolPageData(
+                        overview(month, BigDecimal.TEN), null, "GitHub API Error (HTTP 503): Unavailable"))
+                .thenReturn(pageData(overview(month, BigDecimal.TEN), emptyReport(month, shortToday)));
+
+        OrgCreditPoolBean bean = beanWithFixedToday(shortToday);
+        bean.usageService = usageService;
+        FacesContext facesContext = mock(FacesContext.class);
+        try (var context = mockStatic(FacesContext.class)) {
+            context.when(FacesContext::getCurrentInstance).thenReturn(facesContext);
+            bean.restoreFromParams();
+        }
+
+        assertThat(bean.isDataLoaded()).isTrue();
+        assertThat(bean.isError()).isFalse();
+        assertThat(bean.isChartUnavailable()).isTrue();
+        assertThat(bean.getChartErrorMessage()).contains("503", "Unavailable");
+        assertThat(bean.getUsageChartJson()).isEmpty();
+        ArgumentCaptor<FacesMessage> message = ArgumentCaptor.forClass(FacesMessage.class);
+        verify(facesContext).addMessage(isNull(), message.capture());
+        assertThat(message.getValue().getSeverity()).isEqualTo(FacesMessage.SEVERITY_WARN);
+        assertThat(message.getValue().getSummary()).contains("Usage trend chart unavailable");
+
+        bean.restoreFromParams();
+        assertThat(bean.isChartUnavailable()).isFalse();
+        assertThat(bean.getChartErrorMessage()).isNull();
+        assertThat(bean.getUsageChartJson())
+                .contains("\"labels\":[\"2026-08-01\",\"2026-08-02\",\"2026-08-03\"]");
+    }
+
     private static CopilotUsageService.OrgCreditPoolPageData pageData(
             OrgCreditPoolOverview overview, MonthlyUsageReport dailyReport) {
         return new CopilotUsageService.OrgCreditPoolPageData(overview, dailyReport);
@@ -179,6 +225,12 @@ class OrgCreditPoolBeanTest {
 
     private static MonthlyUsageReport emptyReport(YearMonth yearMonth) {
         return new MonthlyUsageReport("test-org", "", yearMonth, List.of(), Instant.EPOCH);
+    }
+
+    private static MonthlyUsageReport emptyReport(YearMonth yearMonth, LocalDate coverageEndDate) {
+        return new MonthlyUsageReport("test-org", "", yearMonth, List.of(),
+                coverageEndDate.atStartOfDay().toInstant(java.time.ZoneOffset.UTC),
+                coverageEndDate, null, false, null, null, false, false, false);
     }
 
     private static OrgCreditPoolOverview overview(YearMonth yearMonth, BigDecimal capacity) {

@@ -230,13 +230,38 @@ class GitHubApiUsageRepositoryTest {
         when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
                 .thenReturn(new AiCreditUsageResponse());
 
-        repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
+        var report = repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
 
+        assertThat(report.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 15));
         verify(billingClient, times(15))
                 .getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull());
         verify(billingClient, never())
                 .getAiCreditUsage("org", 2026, 12, 16, null);
         verify(billingClient, never()).getBudgets(anyString(), anyInt(), anyInt(), any(), any());
+    }
+
+    @Test
+    void findOrgDailyUsage_preservesFetchWindowCutoffWhenUtcDateRollsOverMidFetch() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-03T23:59:59Z"));
+        repository.clock = mutableUtcClock(nowRef);
+        repository.maxConcurrencyConfig = Optional.of("1");
+        repository.initConcurrency();
+
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2026), eq(12), anyInt(), isNull()))
+                .thenAnswer(inv -> {
+                    int day = inv.getArgument(3);
+                    if (day == 2) {
+                        nowRef.set(Instant.parse("2026-12-04T00:00:00Z"));
+                    }
+                    return buildResponse(10, 1.0);
+                });
+
+        var report = repository.findOrgDailyUsage("org", YearMonth.of(2026, 12));
+
+        assertThat(report.getDailyUsages()).hasSize(3);
+        assertThat(report.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 3));
+        assertThat(LocalDate.ofInstant(report.getFetchedAt(), ZoneOffset.UTC))
+                .isEqualTo(LocalDate.of(2026, 12, 4));
     }
 
     @Test

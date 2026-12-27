@@ -195,6 +195,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
 
             dailyUsages.sort(Comparator.comparing(DailyUsage::getDate));
             return new MonthlyUsageReport(org, reportLogin, yearMonth, dailyUsages, Instant.now(clock),
+                    window.lastDay(),
                     null, false,
                     budgetResult.capacityCredits(),
                     budgetResult.consumedCredits(),

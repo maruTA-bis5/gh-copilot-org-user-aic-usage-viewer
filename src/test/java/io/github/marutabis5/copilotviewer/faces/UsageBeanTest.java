@@ -110,20 +110,23 @@ class UsageBeanTest {
     }
 
     @Test
-    void usageChartJson_usesUtcCutoffAndSwitchesBetweenUserModelAndModes() {
-        LocalDate today = LocalDate.of(2026, 12, 3);
+    void usageChartJson_usesReportCoverageEndDateEvenAfterUtcDateAdvances() {
         YearMonth month = YearMonth.of(2026, 12);
+        LocalDate fetchedCutoff = LocalDate.of(2026, 12, 3);
         DailyUsage day1 = new DailyUsage(month.atDay(1), List.of(
                 new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 10, 0, 10, 1.0),
                 new UsageItem("Copilot", "AI Credits", "", "credits", 2, 0, 2, 0.2)));
         MonthlyUsageReport report = new MonthlyUsageReport(
-                "org", "alice", month, List.of(day1), Instant.EPOCH);
+                "org", "alice", month, List.of(day1), Instant.parse("2026-12-03T23:59:59Z"),
+                fetchedCutoff, null, false, null, null, false, false, false);
 
-        UsageBean bean = beanWithReportAndToday(report, today, mock(FacesContext.class));
+        // Simulate toggling after UTC midnight rollover to Dec 4.
+        UsageBean bean = beanWithReportAndToday(report, LocalDate.of(2026, 12, 4), mock(FacesContext.class));
 
         String userPerDay = bean.getUsageChartJson();
         assertThat(userPerDay)
                 .contains("\"labels\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\"]")
+                .doesNotContain("2026-12-04")
                 .contains("\"label\":\"alice\"")
                 .contains("\"data\":[12.0,0.0,0.0]")
                 .contains("\"stacked\":false");
@@ -132,6 +135,8 @@ class UsageBeanTest {
         bean.setChartMode("cumulative");
         String modelCumulative = bean.getUsageChartJson();
         assertThat(modelCumulative)
+                .contains("\"labels\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\"]")
+                .doesNotContain("2026-12-04")
                 .contains("\"label\":\"(unknown)\"")
                 .contains("\"data\":[2.0,2.0,2.0]")
                 .contains("\"label\":\"gpt-4o\"")

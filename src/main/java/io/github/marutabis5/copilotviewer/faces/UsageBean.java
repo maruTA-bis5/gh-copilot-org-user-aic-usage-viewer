@@ -139,7 +139,8 @@ public class UsageBean implements Serializable {
 
     /**
      * Builds the Chart.js 4 configuration JSON for the user's daily or cumulative usage trend
-     * across every calendar day in the reported month (capped at today UTC for the current month).
+     * across every calendar day in the loaded report's fetch window
+     * ({@code yearMonth.atDay(1)} through {@link MonthlyUsageReport#getCoverageEndDate()}).
      *
      * @return Chart.js 4 JSON string, or an empty string when no report is loaded
      */
@@ -147,14 +148,15 @@ public class UsageBean implements Serializable {
         if (report == null) {
             return "";
         }
-        LocalDate today = todayUtc();
+        LocalDate startDate = report.getYearMonth().atDay(1);
+        LocalDate endDate = report.getCoverageEndDate();
         boolean cumulative = MODE_CUMULATIVE.equals(chartMode);
         if (SERIES_MODEL.equals(chartSeries)) {
             return CHART_JSON_BUILDER.buildPerModelSeries(
-                    report.getYearMonth(), today, report.getDailyUsages(), cumulative);
+                    startDate, endDate, report.getDailyUsages(), cumulative);
         }
         return CHART_JSON_BUILDER.buildSingleTotalSeries(
-                report.getYearMonth(), today, report.getDailyUsages(), report.getLogin(), cumulative);
+                startDate, endDate, report.getDailyUsages(), report.getLogin(), cumulative);
     }
 
     // =========================================================================

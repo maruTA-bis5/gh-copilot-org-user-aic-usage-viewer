@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 
@@ -103,5 +104,26 @@ class MonthlyUsageReportTest {
 
         assertThat(unavailable.isUserBudgetLookupUnavailable()).isTrue();
         assertThat(unavailable.isUserBudgetSet()).isFalse();
+    }
+
+    @Test
+    void coverageEndDate_defaultsFromFetchedAtAndRespectsExplicitCutoff() {
+        YearMonth dec2026 = YearMonth.of(2026, 12);
+        Instant fetchedDec3 = Instant.parse("2026-12-03T23:59:59Z");
+        Instant fetchedJan1 = Instant.parse("2027-01-01T00:00:00Z");
+
+        MonthlyUsageReport currentMonthDefault = new MonthlyUsageReport(
+                "org", "alice", dec2026, List.of(), fetchedDec3);
+        MonthlyUsageReport pastMonthDefault = new MonthlyUsageReport(
+                "org", "alice", dec2026, List.of(), fetchedJan1);
+        MonthlyUsageReport explicitCutoff = new MonthlyUsageReport(
+                "org", "alice", dec2026, List.of(), fetchedJan1,
+                LocalDate.of(2026, 12, 3),
+                null, false, null, null, false, false, false);
+
+        assertThat(currentMonthDefault.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 3));
+        assertThat(pastMonthDefault.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 31));
+        assertThat(explicitCutoff.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 3));
+        assertThat(explicitCutoff).isNotEqualTo(pastMonthDefault);
     }
 }

@@ -46,6 +46,7 @@ public class OrgCreditPoolBean implements Serializable {
     // ---- View state --------------------------------------------------------
     private OrgCreditPoolOverview creditPool;
     private MonthlyUsageReport dailyUsageReport;
+    private String chartErrorMessage;
     private boolean error;
     private String chartSeries = SERIES_ORG_WIDE;
     private String chartMode = MODE_PER_DAY;
@@ -121,9 +122,25 @@ public class OrgCreditPoolBean implements Serializable {
         return error;
     }
 
+    /** {@code true} when the overview loaded successfully but the usage trend chart fetch failed. */
+    public boolean isChartUnavailable() {
+        return creditPool != null && dailyUsageReport == null;
+    }
+
+    /**
+     * Returns a safe user-facing explanation when the usage trend chart could not be loaded,
+     * or {@code null} when chart data is available.
+     *
+     * @return chart error message, or {@code null}
+     */
+    public String getChartErrorMessage() {
+        return chartErrorMessage;
+    }
+
     /**
      * Builds the Chart.js 4 configuration JSON for the organization's daily or cumulative usage
-     * trend across every calendar day in the reported month (capped at today UTC for the current month).
+     * trend across every calendar day in the loaded report's fetch window
+     * ({@code yearMonth.atDay(1)} through {@link MonthlyUsageReport#getCoverageEndDate()}).
      *
      * @return Chart.js 4 JSON string, or an empty string when overview or daily usage is not loaded
      */
@@ -131,15 +148,16 @@ public class OrgCreditPoolBean implements Serializable {
         if (dailyUsageReport == null || creditPool == null) {
             return "";
         }
-        LocalDate today = todayUtc();
+        LocalDate startDate = dailyUsageReport.getYearMonth().atDay(1);
+        LocalDate endDate = dailyUsageReport.getCoverageEndDate();
         boolean cumulative = MODE_CUMULATIVE.equals(chartMode);
         if (SERIES_MODEL.equals(chartSeries)) {
             return CHART_JSON_BUILDER.buildPerModelSeries(
-                    dailyUsageReport.getYearMonth(), today, dailyUsageReport.getDailyUsages(), cumulative);
+                    startDate, endDate, dailyUsageReport.getDailyUsages(), cumulative);
         }
         return CHART_JSON_BUILDER.buildSingleTotalSeries(
-                dailyUsageReport.getYearMonth(),
-                today,
+                startDate,
+                endDate,
                 dailyUsageReport.getDailyUsages(),
                 creditPool.getOrg(),
                 cumulative);
@@ -193,6 +211,7 @@ public class OrgCreditPoolBean implements Serializable {
     private void loadOverview() {
         creditPool = null;
         dailyUsageReport = null;
+        chartErrorMessage = null;
         error = false;
 
         try {
@@ -200,6 +219,17 @@ public class OrgCreditPoolBean implements Serializable {
                     usageService.getOrgCreditPoolPageData(yearMonth);
             creditPool = pageData.overview();
             dailyUsageReport = pageData.dailyUsageReport();
+            if (pageData.isChartUnavailable()) {
+                String detail = (pageData.chartErrorDetail() != null
+                        && !pageData.chartErrorDetail().isBlank())
+                        ? pageData.chartErrorDetail()
+                        : "Daily usage data could not be retrieved.";
+                chartErrorMessage = detail;
+                FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
+                        FacesMessage.SEVERITY_WARN,
+                        "Usage trend chart unavailable",
+                        detail));
+            }
         } catch (ValidationException e) {
             error = true;
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
