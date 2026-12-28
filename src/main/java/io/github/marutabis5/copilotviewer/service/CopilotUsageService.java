@@ -80,17 +80,16 @@ public class CopilotUsageService {
         String login    = validateLogin(loginRaw);
         YearMonth ym    = validateYearMonth(yearMonthRaw);
         String orgValue = validateOrg(org);
-        boolean currentMonth = ym.equals(currentUtcMonth());
-
         LOG.infof("Usage query started: org=%s, user=%s, yearMonth=%s, forceRefresh=%s",
                 orgValue, login, ym, forceRefresh);
         long startNs = System.nanoTime();
 
         MonthlyUsageReport report;
-        if (!currentMonth && forceRefresh) {
+        boolean isCurrentMonthForRouting = ym.equals(currentUtcMonth());
+        if (!isCurrentMonthForRouting && forceRefresh) {
             report = databaseRepository.save(apiRepository.findByOrgAndUserAndMonth(orgValue, login, ym));
         } else {
-            UsageRepository repository = selectRepository(ym);
+            UsageRepository repository = selectRepository(isCurrentMonthForRouting);
             report = repository.findByOrgAndUserAndMonth(orgValue, login, ym);
         }
 
@@ -184,10 +183,11 @@ public class CopilotUsageService {
         }
 
         OrgCreditPoolOverview rawOverview;
-        if (forceRefresh && !ym.equals(currentUtcMonth())) {
+        boolean isCurrentMonthForRouting = ym.equals(currentUtcMonth());
+        if (!isCurrentMonthForRouting && forceRefresh) {
             rawOverview = databaseRepository.save(apiRepository.findOrgCreditPoolUsage(orgValue, ym));
         } else {
-            UsageRepository repository = selectRepository(ym);
+            UsageRepository repository = selectRepository(isCurrentMonthForRouting);
             rawOverview = repository.findOrgCreditPoolUsage(orgValue, ym);
         }
 
@@ -312,8 +312,8 @@ public class CopilotUsageService {
      * <p>Past months use {@link DatabaseUsageRepository} (PostgreSQL read-through cache);
      * the current UTC month always uses {@link GitHubApiUsageRepository}.</p>
      */
-    private UsageRepository selectRepository(YearMonth yearMonth) {
-        if (!yearMonth.equals(currentUtcMonth())) {
+    private UsageRepository selectRepository(boolean isCurrentMonth) {
+        if (!isCurrentMonth) {
             return databaseRepository;
         }
         return apiRepository;
