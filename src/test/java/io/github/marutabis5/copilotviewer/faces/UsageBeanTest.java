@@ -33,8 +33,8 @@ class UsageBeanTest {
         MonthlyUsageReport currentReport = report(currentMonth, List.of(), null, false, UsageDataSource.API);
         MonthlyUsageReport pastReport = report(currentMonth.minusMonths(1), List.of(), null, false, UsageDataSource.API);
 
-        assertThat(beanWithReport(currentReport, mock(FacesContext.class)).isCurrentMonth()).isTrue();
-        assertThat(beanWithReport(pastReport, mock(FacesContext.class)).isCurrentMonth()).isFalse();
+        assertThat(beanWithReport(currentReport, currentMonth, mock(FacesContext.class)).isCurrentMonth()).isTrue();
+        assertThat(beanWithReport(pastReport, currentMonth, mock(FacesContext.class)).isCurrentMonth()).isFalse();
     }
 
     @Test

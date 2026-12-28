@@ -9,7 +9,7 @@ Per-user GitHub Copilot AI-credit usage viewer for a single GitHub Organization.
 | Java | 21 (tested with Eclipse Temurin 21) |
 | Maven | 3.9+ |
 | PostgreSQL | 17 (for caching past months' usage) |
-| Docker / Docker Compose | Optional (for containerized startup or running PostgreSQL locally) |
+| Docker / Docker Compose | Required for `mvn test` / `mvn verify` (Testcontainers `postgres:17-alpine`) and containerized startup |
 
 > **Note:** The build requires Java 21. Make sure `JAVA_HOME` points to a JDK 21 installation.
 > ```sh
@@ -52,13 +52,13 @@ WildFly 42 is provisioned with `wildfly-datasources-galleon-pack` (`datasources-
 ## Build
 
 ```sh
-# Compile and run all tests
+# Compile and run all tests (requires a running Docker-compatible container runtime for Testcontainers)
 mvn test
 
 # Package the WildFly Bootable JAR (skips tests)
 mvn package -Dmaven.test.skip=true
 
-# Run tests and build the Bootable JAR
+# Run tests and build the Bootable JAR (requires a running Docker-compatible container runtime for Testcontainers)
 mvn verify
 ```
 
