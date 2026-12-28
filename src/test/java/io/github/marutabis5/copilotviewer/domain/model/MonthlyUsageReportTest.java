@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 
@@ -126,6 +127,30 @@ class MonthlyUsageReportTest {
                 .isInstanceOf(NullPointerException.class);
     }
 
+    @Test
+    void coverageEndDate_isRequiredAndParticipatesInEquality() {
+        YearMonth dec2026 = YearMonth.of(2026, 12);
+        Instant fetchedJan1 = Instant.parse("2027-01-01T00:00:00Z");
+
+        MonthlyUsageReport fullMonth = new MonthlyUsageReport(
+                "org", "alice", dec2026, List.of(), fetchedJan1,
+                dec2026.atEndOfMonth(),
+                null, false, null, null, false, false, false, UsageDataSource.API);
+        MonthlyUsageReport explicitCutoff = new MonthlyUsageReport(
+                "org", "alice", dec2026, List.of(), fetchedJan1,
+                LocalDate.of(2026, 12, 3),
+                null, false, null, null, false, false, false, UsageDataSource.API);
+
+        assertThat(fullMonth.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 31));
+        assertThat(explicitCutoff.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 3));
+        assertThat(explicitCutoff).isNotEqualTo(fullMonth);
+        assertThatThrownBy(() -> new MonthlyUsageReport(
+                "org", "alice", dec2026, List.of(), fetchedJan1,
+                null,
+                null, false, null, null, false, false, false, UsageDataSource.API))
+                .isInstanceOf(NullPointerException.class);
+    }
+
     private static MonthlyUsageReport report(YearMonth month,
                                              List<DailyUsage> dailyUsages,
                                              BigDecimal includedCredits,
@@ -138,6 +163,7 @@ class MonthlyUsageReportTest {
                                              UsageDataSource dataSource) {
         return new MonthlyUsageReport(
                 "org", "alice", month, dailyUsages, Instant.EPOCH,
+                month.atEndOfMonth(),
                 includedCredits, includedCreditsUnavailable,
                 userBudgetCapacityCredits, userBudgetConsumedCredits,
                 universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage,

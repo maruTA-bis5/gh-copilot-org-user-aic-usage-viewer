@@ -75,7 +75,7 @@ class DatabaseUsageRepositoryTest {
     void setUp() throws SQLException {
         try (Connection conn = pgDataSource.getConnection();
              Statement stmt = conn.createStatement()) {
-            stmt.execute("TRUNCATE TABLE user_usage_items, user_fetch_manifest, org_pool_usage");
+            stmt.execute("TRUNCATE TABLE user_usage_items, user_fetch_manifest, org_pool_usage, org_daily_usage_items, org_daily_fetch_manifest");
         }
 
         repository = new DatabaseUsageRepository();
@@ -105,6 +105,7 @@ class DatabaseUsageRepositoryTest {
         assertThat(loaded.getOrg()).isEqualTo("My-Org");
         assertThat(loaded.getLogin()).isEqualTo("Alice");
         assertThat(loaded.getYearMonth()).isEqualTo(ym);
+        assertThat(loaded.getCoverageEndDate()).isEqualTo(ym.atEndOfMonth());
         assertThat(loaded.getFetchedAt()).isEqualTo(fetchedAt);
         assertThat(loaded.getDailyUsages()).hasSize(2);
         assertThat(loaded.getDailyUsages().get(0).getDate()).isEqualTo(LocalDate.of(2025, 11, 1));
@@ -269,6 +270,9 @@ class DatabaseUsageRepositoryTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasCause(outage);
         assertThatThrownBy(() -> repository.findOrgCreditPoolUsage("org", ym))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCause(outage);
+        assertThatThrownBy(() -> repository.findOrgDailyUsage("org", ym))
                 .isInstanceOf(IllegalStateException.class)
                 .hasCause(outage);
         verifyNoInteractions(apiRepository);
@@ -635,6 +639,221 @@ class DatabaseUsageRepositoryTest {
         assertThat(stored.isPreventFurtherUsage()).isTrue();
     }
 
+    @Test
+    void orgDaily_roundTrip_preservesItemsOrderCoverageAndFetchedAt() {
+        YearMonth ym = YearMonth.of(2025, 11);
+        Instant fetchedAt = Instant.parse("2026-01-10T12:34:56.123456Z");
+        UsageItem item1 = new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 10.5, 5.25, 5.25, 1.25);
+        UsageItem item2 = new UsageItem("Copilot", "AI Credits", "claude-3.5", "credits", 2.0, 0.0, 2.0, 0.5);
+        UsageItem day2Item = new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 4.0, 4.0, 0.0, 0.0);
+
+        MonthlyUsageReport toSave = report(
+                "My-Org", "", ym,
+                List.of(
+                        new DailyUsage(LocalDate.of(2025, 11, 2), List.of(day2Item)),
+                        new DailyUsage(LocalDate.of(2025, 11, 1), List.of(item1, item2))),
+                fetchedAt);
+
+        repository.saveOrgDailyUsage(toSave);
+        MonthlyUsageReport loaded = repository.findOrgDailyUsage("my-org", ym);
+
+        assertThat(loaded.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(loaded.getOrg()).isEqualTo("my-org");
+        assertThat(loaded.getLogin()).isEmpty();
+        assertThat(loaded.getYearMonth()).isEqualTo(ym);
+        assertThat(loaded.getCoverageEndDate()).isEqualTo(ym.atEndOfMonth());
+        assertThat(loaded.getFetchedAt()).isEqualTo(fetchedAt);
+        assertThat(loaded.getDailyUsages()).hasSize(2);
+        assertThat(loaded.getDailyUsages().get(0).getDate()).isEqualTo(LocalDate.of(2025, 11, 1));
+        assertThat(loaded.getDailyUsages().get(0).getItems()).containsExactly(item1, item2);
+        assertThat(loaded.getDailyUsages().get(1).getDate()).isEqualTo(LocalDate.of(2025, 11, 2));
+        assertThat(loaded.getDailyUsages().get(1).getItems()).containsExactly(day2Item);
+        verifyNoInteractions(apiRepository);
+    }
+
+    @Test
+    void orgDaily_emptyMonthManifestHit_doesNotRequeryApi() {
+        YearMonth ym = YearMonth.of(2025, 10);
+        Instant fetchedAt = Instant.parse("2025-11-05T08:00:00Z");
+        MonthlyUsageReport emptyApiReport = report("my-org", "", ym, List.of(), fetchedAt);
+        when(apiRepository.findOrgDailyUsage("my-org", ym)).thenReturn(emptyApiReport);
+
+        MonthlyUsageReport first = repository.findOrgDailyUsage("my-org", ym);
+        MonthlyUsageReport second = repository.findOrgDailyUsage("my-org", ym);
+
+        assertThat(first.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(first.isEmpty()).isTrue();
+        assertThat(second.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(second.isEmpty()).isTrue();
+        assertThat(second.getLogin()).isEmpty();
+        assertThat(second.getCoverageEndDate()).isEqualTo(ym.atEndOfMonth());
+        assertThat(second.getFetchedAt()).isEqualTo(fetchedAt);
+        verify(apiRepository, times(1)).findOrgDailyUsage("my-org", ym);
+    }
+
+    @Test
+    void orgDaily_cacheMissFetchesFromApiAndPersists() {
+        YearMonth ym = YearMonth.of(2025, 7);
+        Instant fetchedAt = Instant.parse("2025-08-01T00:00:00Z");
+        UsageItem item = new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 15, 10, 5, 0.75);
+        MonthlyUsageReport apiReport = report(
+                "Org", "", ym, List.of(new DailyUsage(ym.atDay(3), List.of(item))), fetchedAt);
+        when(apiRepository.findOrgDailyUsage("Org", ym)).thenReturn(apiReport);
+
+        MonthlyUsageReport first = repository.findOrgDailyUsage("Org", ym);
+        MonthlyUsageReport second = repository.findOrgDailyUsage("org", ym);
+
+        assertThat(first.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(second.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(second.getOrg()).isEqualTo("org");
+        assertThat(second.getLogin()).isEmpty();
+        assertThat(second.getDailyUsages()).singleElement()
+                .satisfies(day -> assertThat(day.getItems()).containsExactly(item));
+        verify(apiRepository, times(1)).findOrgDailyUsage("Org", ym);
+    }
+
+    @Test
+    void orgDaily_olderSnapshotDoesNotOverwriteNewerCache_equalOrNewerDoes() {
+        YearMonth ym = YearMonth.of(2025, 8);
+        Instant t1 = Instant.parse("2025-09-01T10:00:00Z");
+        Instant t2 = Instant.parse("2025-09-02T10:00:00Z");
+        Instant t3 = Instant.parse("2025-09-03T10:00:00Z");
+
+        UsageItem newerItem = new UsageItem("Copilot", "AI Credits", "newer", "credits", 20, 8, 12, 2.5);
+        UsageItem staleItem = new UsageItem("Copilot", "AI Credits", "stale", "credits", 1, 1, 0, 0.0);
+        UsageItem equalTsItem = new UsageItem("Copilot", "AI Credits", "equal-ts", "credits", 30, 10, 20, 3.0);
+        UsageItem newestItem = new UsageItem("Copilot", "AI Credits", "newest", "credits", 40, 10, 30, 4.0);
+
+        MonthlyUsageReport savedNewer = repository.saveOrgDailyUsage(report(
+                "org", "", ym,
+                List.of(new DailyUsage(ym.atDay(2), List.of(newerItem))), t2));
+        assertThat(savedNewer.getDataSource()).isEqualTo(UsageDataSource.API);
+
+        MonthlyUsageReport staleResult = repository.saveOrgDailyUsage(report(
+                "Org", "", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(staleItem))), t1));
+        assertThat(staleResult.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(staleResult.getOrg()).isEqualTo("Org");
+        assertThat(staleResult.getLogin()).isEmpty();
+        assertThat(staleResult.getCoverageEndDate()).isEqualTo(ym.atEndOfMonth());
+        assertThat(staleResult.getFetchedAt()).isEqualTo(t2);
+        assertThat(staleResult.getDailyUsages().get(0).getItems()).containsExactly(newerItem);
+
+        MonthlyUsageReport equalResult = repository.saveOrgDailyUsage(report(
+                "org", "", ym,
+                List.of(new DailyUsage(ym.atDay(3), List.of(equalTsItem))), t2));
+        assertThat(equalResult.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(repository.findOrgDailyUsage("org", ym).getDailyUsages().get(0).getItems())
+                .containsExactly(equalTsItem);
+
+        MonthlyUsageReport newerResult = repository.saveOrgDailyUsage(report(
+                "org", "", ym,
+                List.of(new DailyUsage(ym.atDay(4), List.of(newestItem))), t3));
+        assertThat(newerResult.getDataSource()).isEqualTo(UsageDataSource.API);
+        MonthlyUsageReport afterNewer = repository.findOrgDailyUsage("org", ym);
+        assertThat(afterNewer.getFetchedAt()).isEqualTo(t3);
+        assertThat(afterNewer.getDailyUsages().get(0).getItems()).containsExactly(newestItem);
+    }
+
+    @Test
+    void orgDaily_saveRetriesOnUniqueViolationAndReturnsWinningNewerSnapshot() {
+        YearMonth ym = YearMonth.of(2025, 3);
+        Instant older = Instant.parse("2025-04-01T00:00:00Z");
+        Instant newer = Instant.parse("2025-04-02T00:00:00Z");
+        UsageItem competingItem = new UsageItem("Copilot", "AI Credits", "winner", "credits", 50, 20, 30, 5.0);
+        UsageItem losingItem = new UsageItem("Copilot", "AI Credits", "loser", "credits", 1, 0, 1, 0.25);
+
+        AtomicBoolean injected = new AtomicBoolean(false);
+        repository.dataSource = injectBeforeFirstInsert("INSERT INTO org_daily_fetch_manifest", injected, () -> {
+            DatabaseUsageRepository competitor = new DatabaseUsageRepository();
+            competitor.dataSource = pgDataSource;
+            competitor.saveOrgDailyUsage(report(
+                    "org", "", ym,
+                    List.of(new DailyUsage(ym.atDay(10), List.of(competingItem))), newer));
+        });
+
+        MonthlyUsageReport result = repository.saveOrgDailyUsage(report(
+                "Org", "", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(losingItem))), older));
+
+        assertThat(injected.get()).isTrue();
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(result.getOrg()).isEqualTo("Org");
+        assertThat(result.getLogin()).isEmpty();
+        assertThat(result.getCoverageEndDate()).isEqualTo(ym.atEndOfMonth());
+        assertThat(result.getFetchedAt()).isEqualTo(newer);
+        assertThat(result.getDailyUsages().get(0).getItems()).containsExactly(competingItem);
+    }
+
+    @Test
+    void orgDaily_saveRetriesOnUniqueViolationAndOverwritesOlderCompetitor() {
+        YearMonth ym = YearMonth.of(2025, 2);
+        Instant older = Instant.parse("2025-03-01T00:00:00Z");
+        Instant newer = Instant.parse("2025-03-02T00:00:00Z");
+        UsageItem competingItem = new UsageItem("Copilot", "AI Credits", "older", "credits", 1, 0, 1, 0.25);
+        UsageItem winningItem = new UsageItem("Copilot", "AI Credits", "newer", "credits", 50, 20, 30, 5.0);
+
+        AtomicBoolean injected = new AtomicBoolean(false);
+        repository.dataSource = injectBeforeFirstInsert("INSERT INTO org_daily_fetch_manifest", injected, () -> {
+            DatabaseUsageRepository competitor = new DatabaseUsageRepository();
+            competitor.dataSource = pgDataSource;
+            competitor.saveOrgDailyUsage(report(
+                    "org", "", ym,
+                    List.of(new DailyUsage(ym.atDay(1), List.of(competingItem))), older));
+        });
+
+        MonthlyUsageReport incoming = report(
+                "org", "", ym,
+                List.of(new DailyUsage(ym.atDay(10), List.of(winningItem))), newer);
+        MonthlyUsageReport result = repository.saveOrgDailyUsage(incoming);
+
+        assertThat(injected.get()).isTrue();
+        assertThat(result).isSameAs(incoming);
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.API);
+
+        MonthlyUsageReport stored = repository.findOrgDailyUsage("org", ym);
+        assertThat(stored.getFetchedAt()).isEqualTo(newer);
+        assertThat(stored.getDailyUsages().get(0).getItems()).containsExactly(winningItem);
+    }
+
+    @Test
+    void orgDaily_failedReplacementPreservesPreviousManifestAndItems() throws SQLException {
+        YearMonth ym = YearMonth.of(2025, 8);
+        Instant fetchedAt = Instant.parse("2025-09-01T10:00:00Z");
+        UsageItem cached = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 10, 5, 5, 1);
+        repository.saveOrgDailyUsage(report("org", "", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt));
+
+        try (Connection conn = pgDataSource.getConnection(); Statement statement = conn.createStatement()) {
+            statement.executeUpdate(
+                    "ALTER TABLE org_daily_usage_items ADD CONSTRAINT chk_reject_org_model CHECK (model <> 'rejected-model')");
+        }
+        try {
+            UsageItem valid = new UsageItem("Copilot", "AI Credits", "replacement", "credits", 20, 0, 20, 2);
+            UsageItem invalid = new UsageItem("Copilot", "AI Credits", "rejected-model", "credits", 30, 0, 30, 3);
+            MonthlyUsageReport replacement = report("org", "", ym,
+                    List.of(new DailyUsage(ym.atDay(2), List.of(valid, invalid))), fetchedAt.plusSeconds(60));
+
+            assertThatThrownBy(() -> repository.saveOrgDailyUsage(replacement))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(SQLException.class);
+        } finally {
+            try (Connection conn = pgDataSource.getConnection(); Statement statement = conn.createStatement()) {
+                statement.executeUpdate(
+                        "ALTER TABLE org_daily_usage_items DROP CONSTRAINT IF EXISTS chk_reject_org_model");
+            }
+        }
+
+        MonthlyUsageReport loaded = repository.findOrgDailyUsage("org", ym);
+        assertThat(loaded.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(loaded.getFetchedAt()).isEqualTo(fetchedAt);
+        assertThat(loaded.getDailyUsages()).singleElement().satisfies(day -> {
+            assertThat(day.getDate()).isEqualTo(ym.atDay(1));
+            assertThat(day.getItems()).containsExactly(cached);
+        });
+        verifyNoInteractions(apiRepository);
+    }
+
     private DataSource injectBeforeFirstInsert(String sqlPrefix, AtomicBoolean injected, Runnable competingCommit) {
         return (DataSource) Proxy.newProxyInstance(
                 DataSource.class.getClassLoader(),
@@ -696,6 +915,7 @@ class DatabaseUsageRepositoryTest {
                                              Instant fetchedAt) {
         return new MonthlyUsageReport(
                 org, login, yearMonth, dailyUsages, fetchedAt,
+                yearMonth.atEndOfMonth(),
                 null, false, null, null, false, false, false, UsageDataSource.API);
     }
 

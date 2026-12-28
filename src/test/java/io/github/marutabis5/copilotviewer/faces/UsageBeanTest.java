@@ -13,6 +13,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -114,14 +115,20 @@ class UsageBeanTest {
     }
 
     @Test
-    void forceRefreshUsesLoadedReportIdentityAndSwitchesSourceToApi() {
+    void forceRefreshUsesLoadedReportIdentityAndSwitchesSourceToApiAndRebuildsChart() {
         YearMonth currentMonth = YearMonth.of(2026, 8);
         YearMonth pastMonth = currentMonth.minusMonths(1);
+        DailyUsage oldDay = new DailyUsage(pastMonth.atDay(1), List.of(
+                new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 5, 0, 5, 0.5)));
+        DailyUsage refreshedDay = new DailyUsage(pastMonth.atDay(2), List.of(
+                new UsageItem("Copilot", "AI Credits", "gpt-4.1", "credits", 12, 0, 12, 1.2)));
         MonthlyUsageReport dbReport = new MonthlyUsageReport(
-                "org", "alice", pastMonth, List.of(), Instant.EPOCH,
+                "org", "alice", pastMonth, List.of(oldDay), Instant.EPOCH,
+                pastMonth.atEndOfMonth(),
                 null, false, null, null, false, false, false, UsageDataSource.DATABASE);
         MonthlyUsageReport refreshedReport = new MonthlyUsageReport(
-                "org", "alice", pastMonth, List.of(), Instant.parse("2026-08-01T12:00:00Z"),
+                "org", "alice", pastMonth, List.of(refreshedDay), Instant.parse("2026-08-01T12:00:00Z"),
+                pastMonth.atEndOfMonth(),
                 null, false, null, null, false, false, false, UsageDataSource.API);
 
         CopilotUsageService service = mock(CopilotUsageService.class);
@@ -137,6 +144,9 @@ class UsageBeanTest {
         try (var context = mockStatic(FacesContext.class)) {
             context.when(FacesContext::getCurrentInstance).thenReturn(facesContext);
             bean.restoreFromParams();
+            String beforeChart = bean.getUsageChartJson();
+            assertThat(beforeChart).contains("5.00");
+
             // Simulate user editing form fields without clicking Search
             bean.setLogin("bob");
             bean.setYearMonth(pastMonth.minusMonths(1));
@@ -146,6 +156,7 @@ class UsageBeanTest {
         assertThat(bean.getReport()).isSameAs(refreshedReport);
         assertThat(bean.getDataSourceDisplay()).isEqualTo("GitHub API");
         assertThat(bean.isCanRefetch()).isFalse();
+        assertThat(bean.getUsageChartJson()).contains("12.00").doesNotContain("5.00");
         verify(service).findUsage("alice", pastMonth.toString(), true);
     }
 
@@ -174,11 +185,14 @@ class UsageBeanTest {
     }
 
     @Test
-    void forceRefreshFailureRetainsDisplayedCachedReportAndEmitsError() {
+    void forceRefreshFailureRetainsDisplayedCachedReportAndChartAndEmitsError() {
         YearMonth currentMonth = YearMonth.of(2026, 8);
         YearMonth pastMonth = currentMonth.minusMonths(1);
+        DailyUsage cachedDay = new DailyUsage(pastMonth.atDay(1), List.of(
+                new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 7, 0, 7, 0.7)));
         MonthlyUsageReport dbReport = new MonthlyUsageReport(
-                "org", "alice", pastMonth, List.of(), Instant.EPOCH,
+                "org", "alice", pastMonth, List.of(cachedDay), Instant.EPOCH,
+                pastMonth.atEndOfMonth(),
                 null, false, null, null, false, false, false, UsageDataSource.DATABASE);
 
         CopilotUsageService service = mock(CopilotUsageService.class);
@@ -201,10 +215,65 @@ class UsageBeanTest {
         assertThat(bean.getReport()).isSameAs(dbReport);
         assertThat(bean.getDataSourceDisplay()).isEqualTo("Database");
         assertThat(bean.isCanRefetch()).isTrue();
+        assertThat(bean.getUsageChartJson()).contains("7.00");
         ArgumentCaptor<FacesMessage> message = ArgumentCaptor.forClass(FacesMessage.class);
         verify(facesContext).addMessage(isNull(), message.capture());
         assertThat(message.getValue().getSeverity()).isEqualTo(FacesMessage.SEVERITY_ERROR);
         assertThat(message.getValue().getSummary()).contains("503");
+    }
+
+    @Test
+    void chartControls_defaultAndNormalizeInvalidValues() {
+        UsageBean bean = new UsageBean();
+
+        assertThat(bean.getChartSeries()).isEqualTo("user");
+        assertThat(bean.getChartMode()).isEqualTo("per-day");
+        assertThat(bean.getUsageChartJson()).isEmpty();
+
+        bean.setChartSeries("model");
+        bean.setChartMode("cumulative");
+        assertThat(bean.getChartSeries()).isEqualTo("model");
+        assertThat(bean.getChartMode()).isEqualTo("cumulative");
+
+        bean.setChartSeries("unknown");
+        bean.setChartMode(null);
+        assertThat(bean.getChartSeries()).isEqualTo("user");
+        assertThat(bean.getChartMode()).isEqualTo("per-day");
+    }
+
+    @Test
+    void usageChartJson_usesReportCoverageEndDateEvenAfterUtcDateAdvances() {
+        YearMonth month = YearMonth.of(2026, 12);
+        LocalDate fetchedCutoff = LocalDate.of(2026, 12, 3);
+        DailyUsage day1 = new DailyUsage(month.atDay(1), List.of(
+                new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 10, 0, 10, 1.0),
+                new UsageItem("Copilot", "AI Credits", "", "credits", 2, 0, 2, 0.2)));
+        MonthlyUsageReport report = new MonthlyUsageReport(
+                "org", "alice", month, List.of(day1), Instant.parse("2026-12-03T23:59:59Z"),
+                fetchedCutoff, null, false, null, null, false, false, false, UsageDataSource.API);
+
+        // Simulate toggling after UTC midnight rollover to Dec 4.
+        UsageBean bean = beanWithReportAndToday(report, LocalDate.of(2026, 12, 4), mock(FacesContext.class));
+
+        String userPerDay = bean.getUsageChartJson();
+        assertThat(userPerDay)
+                .contains("\"labels\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\"]")
+                .doesNotContain("2026-12-04")
+                .contains("\"label\":\"alice\"")
+                .contains("\"data\":[12.00,0.00,0.00]")
+                .contains("\"stacked\":false");
+
+        bean.setChartSeries("model");
+        bean.setChartMode("cumulative");
+        String modelCumulative = bean.getUsageChartJson();
+        assertThat(modelCumulative)
+                .contains("\"labels\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\"]")
+                .doesNotContain("2026-12-04")
+                .contains("\"label\":\"(unknown)\"")
+                .contains("\"data\":[2.00,2.00,2.00]")
+                .contains("\"label\":\"gpt-4o\"")
+                .contains("\"data\":[10.00,10.00,10.00]")
+                .contains("\"stacked\":true");
     }
 
     private static UsageBean beanWithAllocation(BigDecimal includedCredits) {
@@ -214,16 +283,27 @@ class UsageBeanTest {
     }
 
     private static UsageBean beanWithReport(MonthlyUsageReport report, FacesContext facesContext) {
-        return beanWithReport(report, YearMonth.now(ZoneOffset.UTC), facesContext);
+        return beanWithReportAndToday(report, LocalDate.now(ZoneOffset.UTC), facesContext);
     }
 
     private static UsageBean beanWithReport(MonthlyUsageReport report,
                                             YearMonth currentMonth,
                                             FacesContext facesContext) {
+        return beanWithReportAndToday(report, currentMonth.atDay(1), facesContext);
+    }
+
+    private static UsageBean beanWithReportAndToday(MonthlyUsageReport report,
+                                                    LocalDate todayUtc,
+                                                    FacesContext facesContext) {
         YearMonth month = report.getYearMonth();
         CopilotUsageService service = mock(CopilotUsageService.class);
         when(service.findUsage("alice", month.toString(), false)).thenReturn(report);
-        UsageBean bean = beanWithFixedCurrentMonth(currentMonth);
+        UsageBean bean = new UsageBean() {
+            @Override
+            LocalDate todayUtc() {
+                return todayUtc;
+            }
+        };
         bean.usageService = service;
         bean.setLogin("alice");
         bean.setYearMonth(month);
@@ -241,15 +321,17 @@ class UsageBeanTest {
                                              UsageDataSource dataSource) {
         return new MonthlyUsageReport(
                 "org", "alice", month, dailyUsages, Instant.EPOCH,
+                month.atEndOfMonth(),
                 includedCredits, includedCreditsUnavailable,
                 null, null, false, false, false, dataSource);
     }
 
     private static UsageBean beanWithFixedCurrentMonth(YearMonth currentMonth) {
+        LocalDate fixedToday = currentMonth.atDay(15);
         return new UsageBean() {
             @Override
-            YearMonth currentUtcMonth() {
-                return currentMonth;
+            LocalDate todayUtc() {
+                return fixedToday;
             }
         };
     }

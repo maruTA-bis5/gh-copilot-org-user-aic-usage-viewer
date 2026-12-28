@@ -25,6 +25,7 @@ The application reads GitHub settings via **MicroProfile Config** (environment v
 |----------|---------------------|-------------|
 | `github.pat` | `GITHUB_PAT` | Personal Access Token with **Organization administration: read** permission |
 | `github.org` | `GITHUB_ORG` | Target GitHub Organization login (e.g. `my-org`) |
+| `github.api.maxConcurrency` | `GITHUB_API_MAX_CONCURRENCY` | Maximum concurrent GitHub API requests for the per-user view (default: `6`; non-positive or invalid values fall back to `6`) |
 
 Edit `src/main/resources/META-INF/microprofile-config.properties` to supply defaults, or export the environment variables before running.
 
@@ -136,7 +137,8 @@ infrastructure/
                     DatabaseUsageRepository (PostgreSQL read-through cache for past months)
 
 resources/
-  db/migration/   – Flyway SQL migrations (user_usage_items, user_fetch_manifest, org_pool_usage)
+  db/migration/   – Flyway SQL migrations (user_usage_items, user_fetch_manifest, org_pool_usage,
+                    org_daily_usage_items, org_daily_fetch_manifest)
 
 service/
   CopilotUsageService  – input validation, repository selection, force-refresh, INFO/ERROR logging
@@ -155,13 +157,13 @@ webapp/
 ### Key design decisions
 
 * **`UsageRepository` interface** – routes the current UTC month to `GitHubApiUsageRepository` (live, never persisted) and past months to `DatabaseUsageRepository` (PostgreSQL read-through cache).
-* **Empty-month manifest caching** – `user_fetch_manifest` tracks fetched `(org, login, year_month)` keys (normalized case-insensitively) so empty past months are served from PostgreSQL instead of re-querying the API.
-* **Org pool cache scope** – `org_pool_usage` caches monthly usage totals and the additional-budget snapshot (`additional_budget_credits`, `prevent_further_usage`). Live seat-derived `totalPoolCapacity` and `CopilotBillingInfo` are never persisted.
+* **Empty-month manifest caching** – `user_fetch_manifest` tracks fetched `(org, login, year_month)` keys and `org_daily_fetch_manifest` tracks fetched `(org, year_month)` keys (normalized case-insensitively) so empty past months are served from PostgreSQL instead of re-querying the API.
+* **Org pool cache scope** – `org_pool_usage` caches monthly usage totals and the additional-budget snapshot (`additional_budget_credits`, `prevent_further_usage`). Live seat-derived `totalPoolCapacity` and `CopilotBillingInfo` are never persisted. Daily org-wide usage for past months' trend charts is cached separately in `org_daily_usage_items` / `org_daily_fetch_manifest`.
 * **Manual re-fetch from UI** – both pages display the data provenance (`Source: Database` or `Source: GitHub API`) alongside the fetch timestamp. A **Re-fetch from API** button appears only when displaying a past-month result loaded from the database cache (including cached empty past months on `index.xhtml`). Clicking it performs an AJAX postback without redirecting, fetches fresh data from the GitHub API, overwrites the cached row(s) unless a newer snapshot already won in PostgreSQL, and displays the winning snapshot.
 * **PostgreSQL availability** – PostgreSQL is required at application startup (for Flyway migrations) and for all past-month lookups and re-fetches. If PostgreSQL becomes unavailable at runtime, past-month queries fail closed (returning an error rather than silently bypassing the cache), while current-month lookups continue to query the GitHub API directly without touching PostgreSQL.
-* **Cached data serving & PAT revocation policy** – past-month cache hits intentionally serve data directly from PostgreSQL without calling the GitHub API to reduce API traffic. Because cached rows are not re-authorized against GitHub on every read, revoking or narrowing `GITHUB_PAT` does not invalidate already-cached data. Enforce access control at the viewer/network/database boundary (keep the app on a trusted intranet, restrict `APP_BIND_ADDRESS=127.0.0.1`, or place it behind an authenticating reverse proxy). When revoking visibility to previously cached data, follow this exact sequence: **(1) stop the application, (2) truncate/clear the cached PostgreSQL tables (`user_usage_items`, `user_fetch_manifest`, `org_pool_usage`) while the application remains stopped, and (3) restart the application with the intended credentials/access restrictions**. This clears both persisted snapshots and open server-side JSF `@ViewScoped` state without reopening a cache-write race (truncating DB tables while keeping the app online only clears persisted snapshots, leaving already-open browser views holding their previously rendered state on denied refreshes).
-* **Automatic schema migrations** – Flyway (`flyway-core` + `flyway-database-postgresql`) migrates the PostgreSQL schema at CDI `ApplicationScoped` startup via `DatabaseMigrationRunner`.
-* **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month to produce a daily breakdown.
+* **Cached data serving & PAT revocation policy** – past-month cache hits intentionally serve data directly from PostgreSQL without calling the GitHub API to reduce API traffic. Because cached rows are not re-authorized against GitHub on every read, revoking or narrowing `GITHUB_PAT` does not invalidate already-cached data. Enforce access control at the viewer/network/database boundary (keep the app on a trusted intranet, restrict `APP_BIND_ADDRESS=127.0.0.1`, or place it behind an authenticating reverse proxy). When revoking visibility to previously cached data, follow this exact sequence: **(1) stop the application, (2) truncate/clear the cached PostgreSQL tables (`user_usage_items`, `user_fetch_manifest`, `org_pool_usage`, `org_daily_usage_items`, `org_daily_fetch_manifest`) while the application remains stopped, and (3) restart the application with the intended credentials/access restrictions**. This clears both persisted snapshots and open server-side JSF `@ViewScoped` state without reopening a cache-write race (truncating DB tables while keeping the app online only clears persisted snapshots, leaving already-open browser views holding their previously rendered state on denied refreshes).
+* **Automatic schema migrations** – Flyway (`flyway-core` + `flyway-database-postgresql`) migrates the PostgreSQL schema (`V1`–`V4`) at CDI `ApplicationScoped` startup via `DatabaseMigrationRunner`.
+* **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month (up to today in UTC for the current month; full month for past months) to produce a daily breakdown and trend charts. Requests run concurrently on virtual threads (`ManagedExecutorService`) bounded by `github.api.maxConcurrency` (default `6`). For the current UTC month, the user budget lookup and Copilot billing → seat lookup run in parallel with the daily usage requests.
 * **Fixed-delay retry** – up to 2 retries with a fixed 1-second delay on HTTP 429 / 5xx; non-retryable errors (4xx except 429) are surfaced immediately.
 * **Token never exposed** – the PAT is injected server-side only; it is masked in logs and never sent to the browser.
 

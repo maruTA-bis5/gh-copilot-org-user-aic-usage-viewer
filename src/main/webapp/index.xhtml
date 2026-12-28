@@ -15,6 +15,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Copilot AI Credit Usage Viewer</title>
     <h:outputStylesheet library="css" name="style.css"/>
+    <h:outputScript library="js" name="usage-trend-chart.js"/>
 </h:head>
 <h:body>
     <div class="main-card">
@@ -179,6 +180,36 @@
                                            labelTemplate="{value}%"
                                            rendered="#{usageBean.report.userBudgetSet}"
                                            style="margin-bottom:1rem;" />
+                    </p:panel>
+
+                    <p:panel header="Usage Trend" style="margin-top:1.5rem;">
+                        <p:outputPanel id="usageChartPanel">
+                            <div class="chart-controls">
+                                <div class="chart-control-group">
+                                    <p:outputLabel for="chartSeries" value="Group by:" />
+                                    <p:selectOneButton id="chartSeries" value="#{usageBean.chartSeries}" unselectable="false">
+                                        <f:selectItem itemLabel="User" itemValue="user" />
+                                        <f:selectItem itemLabel="Model" itemValue="model" />
+                                        <p:ajax process="@this" update="usageChartPanel" />
+                                    </p:selectOneButton>
+                                </div>
+
+                                <div class="chart-control-group">
+                                    <p:outputLabel for="chartMode" value="Mode:" />
+                                    <p:selectOneButton id="chartMode" value="#{usageBean.chartMode}" unselectable="false">
+                                        <f:selectItem itemLabel="Daily" itemValue="per-day" />
+                                        <f:selectItem itemLabel="Cumulative" itemValue="cumulative" />
+                                        <p:ajax process="@this" update="usageChartPanel" />
+                                    </p:selectOneButton>
+                                </div>
+                            </div>
+
+                            <div class="chart-container">
+                                <p:chart id="usageTrendChart"
+                                         value="#{usageBean.usageChartJson}"
+                                         extender="usageTrendChartExtender" />
+                            </div>
+                        </p:outputPanel>
                     </p:panel>
 
                     <p:panel header="Daily Breakdown" style="margin-top:1.5rem;">

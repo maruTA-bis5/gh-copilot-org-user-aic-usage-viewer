@@ -4,6 +4,7 @@ import java.io.Serializable;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -24,6 +25,7 @@ public final class MonthlyUsageReport implements Serializable {
     private final YearMonth yearMonth;
     private final List<DailyUsage> dailyUsages;
     private final Instant fetchedAt;
+    private final LocalDate coverageEndDate;
     private final BigDecimal includedCredits;
     private final boolean includedCreditsUnavailable;
     private final BigDecimal userBudgetCapacityCredits;
@@ -35,11 +37,31 @@ public final class MonthlyUsageReport implements Serializable {
     private final BigDecimal userBudgetUsageRatePercent;
     private final UsageDataSource dataSource;
 
+    /**
+     * Creates a report with an explicit inclusive daily-fetch cutoff date and
+     * data-source provenance.
+     *
+     * @param org                           GitHub organisation name
+     * @param login                         GitHub user login (empty string for org-wide reports)
+     * @param yearMonth                     target calendar month
+     * @param dailyUsages                   non-empty daily usage entries
+     * @param fetchedAt                     timestamp when the report was fetched
+     * @param coverageEndDate               inclusive cutoff date covered by the daily fetch
+     * @param includedCredits               allocated seat credits for the current month, or {@code null}
+     * @param includedCreditsUnavailable    whether the current month's allocation could not be determined
+     * @param userBudgetCapacityCredits     configured user/universal budget in AI credits, or {@code null}
+     * @param userBudgetConsumedCredits     API-reported consumed budget credits, or {@code null}
+     * @param universalBudget               whether the applicable budget is universal
+     * @param userBudgetLookupUnavailable   whether the applicable budget lookup failed
+     * @param preventFurtherUserBudgetUsage whether the budget blocks further usage when exhausted
+     * @param dataSource                    provenance of the returned data
+     */
     public MonthlyUsageReport(String org,
                               String login,
                               YearMonth yearMonth,
                               List<DailyUsage> dailyUsages,
                               Instant fetchedAt,
+                              LocalDate coverageEndDate,
                               BigDecimal includedCredits,
                               boolean includedCreditsUnavailable,
                               BigDecimal userBudgetCapacityCredits,
@@ -57,6 +79,7 @@ public final class MonthlyUsageReport implements Serializable {
         this.dailyUsages = Collections.unmodifiableList(
                 new ArrayList<>(Objects.requireNonNull(dailyUsages, "dailyUsages must not be null")));
         this.fetchedAt = Objects.requireNonNull(fetchedAt, "fetchedAt must not be null");
+        this.coverageEndDate = Objects.requireNonNull(coverageEndDate, "coverageEndDate must not be null");
         this.includedCredits = includedCredits;
         this.includedCreditsUnavailable = includedCreditsUnavailable;
         this.userBudgetCapacityCredits = userBudgetCapacityCredits;
@@ -87,6 +110,15 @@ public final class MonthlyUsageReport implements Serializable {
     public List<DailyUsage> getDailyUsages() { return dailyUsages; }
     public Instant getFetchedAt() { return fetchedAt; }
     public UsageDataSource getDataSource() { return dataSource; }
+
+    /**
+     * Inclusive end date covered by the daily fetch for this report.
+     * Preserves the UTC cutoff date used when the report was loaded so later
+     * UTC midnight rollovers do not append unfetched days to trend charts.
+     *
+     * @return inclusive coverage end date; never {@code null}
+     */
+    public LocalDate getCoverageEndDate() { return coverageEndDate; }
 
     /** Allocated credits for the current month, or null when not calculated. */
     public BigDecimal getIncludedCredits() { return includedCredits; }
@@ -159,6 +191,7 @@ public final class MonthlyUsageReport implements Serializable {
         return Objects.equals(org, that.org)
                 && Objects.equals(login, that.login)
                 && Objects.equals(yearMonth, that.yearMonth)
+                && Objects.equals(coverageEndDate, that.coverageEndDate)
                 && Objects.equals(includedCredits, that.includedCredits)
                 && includedCreditsUnavailable == that.includedCreditsUnavailable
                 && Objects.equals(userBudgetCapacityCredits, that.userBudgetCapacityCredits)
@@ -172,7 +205,7 @@ public final class MonthlyUsageReport implements Serializable {
 
     @Override
     public int hashCode() {
-        return Objects.hash(org, login, yearMonth, userBudgetCapacityCredits,
+        return Objects.hash(org, login, yearMonth, coverageEndDate, userBudgetCapacityCredits,
                 userBudgetConsumedCredits, universalBudget, userBudgetLookupUnavailable,
                 preventFurtherUserBudgetUsage, dataSource);
     }
