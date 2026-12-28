@@ -192,11 +192,11 @@
                     <p:panel header="Usage Trend" style="margin-top:1.5rem;">
                         <p:outputPanel id="orgChartPanel">
                             <ui:fragment rendered="#{orgCreditPoolBean.chartUnavailable}">
-                                <p:outputLabel value="Usage trend chart is unavailable. #{orgCreditPoolBean.chartErrorMessage}"
+                                <p:outputLabel value="#{orgCreditPoolBean.chartDataAvailable ? 'Usage trend chart could not be refreshed; showing previously loaded chart. ' : 'Usage trend chart is unavailable. '}#{orgCreditPoolBean.chartErrorMessage}"
                                                style="color:#6c757d;" />
                             </ui:fragment>
 
-                            <ui:fragment rendered="#{not orgCreditPoolBean.chartUnavailable}">
+                            <ui:fragment rendered="#{orgCreditPoolBean.chartDataAvailable}">
                                 <div class="chart-controls">
                                     <div class="chart-control-group">
                                         <p:outputLabel for="chartSeries" value="Group by:" />

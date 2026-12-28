@@ -709,6 +709,42 @@ class CopilotUsageServiceTest {
     }
 
     @Test
+    void getOrgCreditPoolPageData_dropsCapacityWhenUtcMonthRollsOverDuringDailyUsage() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T23:59:59Z"));
+        service.clock = mutableUtcClock(nowRef);
+        YearMonth ym = YearMonth.of(2026, 12);
+        MonthlyUsageReport daily = buildOrgDailyReport(ym);
+        CountDownLatch overviewDone = new CountDownLatch(1);
+
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    overviewDone.countDown();
+                    return emptyOverview(ym);
+                });
+        when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    if (!overviewDone.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting for overview to finish");
+                    }
+                    // Simulate UTC month rolling over while waiting on daily usage after overview completed.
+                    nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
+                    return daily;
+                });
+
+        CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym, false);
+
+        assertThat(result.overview().isPoolCapacityAvailable()).isFalse();
+        assertThat(result.overview().getTotalPoolCapacity()).isNull();
+        assertThat(result.overview().getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(result.dailyUsageReport()).isSameAs(daily);
+        verifyNoInteractions(databaseRepository);
+    }
+
+    @Test
     void getOrgCreditPoolPageData_rejectsNullAndFutureMonthsWithoutCallingRepository() {
         service.clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
 

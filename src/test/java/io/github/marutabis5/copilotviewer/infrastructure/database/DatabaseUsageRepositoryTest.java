@@ -260,7 +260,7 @@ class DatabaseUsageRepositoryTest {
     }
 
     @Test
-    void unavailableDatabaseFailsClosedForBothHistoricalReads(@Mock DataSource unavailable) throws SQLException {
+    void unavailableDatabaseFailsClosedForAllHistoricalReads(@Mock DataSource unavailable) throws SQLException {
         SQLException outage = new SQLException("Database connection unavailable", "08006");
         when(unavailable.getConnection()).thenThrow(outage);
         repository.dataSource = unavailable;

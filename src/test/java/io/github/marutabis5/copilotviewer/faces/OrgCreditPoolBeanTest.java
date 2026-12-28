@@ -264,6 +264,48 @@ class OrgCreditPoolBeanTest {
     }
 
     @Test
+    void forceRefreshPartialFailureRetainsCachedChartKeepsRefetchableAndShowsWarning() {
+        YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
+        OrgCreditPoolOverview dbOverview = overview(pastMonth, null, null, false, UsageDataSource.DATABASE);
+        OrgCreditPoolOverview refreshedOverview = overview(pastMonth, null, BigDecimal.TEN, true, UsageDataSource.API);
+        MonthlyUsageReport dbDaily = new MonthlyUsageReport(
+                "test-org", "", pastMonth,
+                List.of(new DailyUsage(pastMonth.atDay(1), List.of(
+                        new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 8, 0, 8, 0.8)))),
+                Instant.EPOCH, pastMonth.atEndOfMonth(),
+                null, false, null, null, false, false, false, UsageDataSource.DATABASE);
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolPageData(pastMonth, false))
+                .thenReturn(pageData(dbOverview, dbDaily));
+        when(usageService.getOrgCreditPoolPageData(pastMonth, true))
+                .thenReturn(new CopilotUsageService.OrgCreditPoolPageData(
+                        refreshedOverview, null, "GitHub API Error (HTTP 503): Unavailable"));
+
+        OrgCreditPoolBean bean = beanWithFixedToday();
+        bean.usageService = usageService;
+        bean.setYearMonth(pastMonth);
+        bean.restoreFromParams();
+
+        FacesContext facesContext = mock(FacesContext.class);
+        try (var context = mockStatic(FacesContext.class)) {
+            context.when(FacesContext::getCurrentInstance).thenReturn(facesContext);
+            bean.forceRefresh();
+        }
+
+        assertThat(bean.getCreditPool()).isSameAs(refreshedOverview);
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("GitHub API");
+        assertThat(bean.isCanRefetch()).isTrue();
+        assertThat(bean.isChartDataAvailable()).isTrue();
+        assertThat(bean.isChartUnavailable()).isTrue();
+        assertThat(bean.getChartErrorMessage()).contains("503", "Unavailable");
+        assertThat(bean.getUsageChartJson()).contains("8.00");
+        ArgumentCaptor<FacesMessage> message = ArgumentCaptor.forClass(FacesMessage.class);
+        verify(facesContext).addMessage(isNull(), message.capture());
+        assertThat(message.getValue().getSeverity()).isEqualTo(FacesMessage.SEVERITY_WARN);
+        assertThat(message.getValue().getSummary()).contains("Usage trend chart unavailable");
+    }
+
+    @Test
     void chartControls_defaultAndNormalizeInvalidValues() {
         OrgCreditPoolBean bean = beanWithFixedToday();
 

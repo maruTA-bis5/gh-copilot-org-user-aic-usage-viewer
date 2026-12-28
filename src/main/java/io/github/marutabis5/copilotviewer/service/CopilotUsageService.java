@@ -339,6 +339,23 @@ public class CopilotUsageService {
                 }
             }
 
+            // Re-check after both tasks complete so a UTC rollover while waiting on
+            // daily usage never exposes current-month capacity for a now-historical month.
+            if (overview.isPoolCapacityAvailable() && !ym.equals(currentYearMonth())) {
+                overview = new OrgCreditPoolOverview(
+                        overview.getOrg(),
+                        overview.getYearMonth(),
+                        overview.getTotalGrossQuantity(),
+                        overview.getTotalDiscountQuantity(),
+                        overview.getTotalNetQuantity(),
+                        overview.getTotalNetAmount(),
+                        null,
+                        overview.getAdditionalBudgetCredits(),
+                        overview.isPreventFurtherUsage(),
+                        overview.getFetchedAt(),
+                        overview.getDataSource());
+            }
+
             if (dailyUsageFailure != null) {
                 if (dailyUsageFailure instanceof GitHubApiException apiEx) {
                     LOG.warnf("Org daily usage chart fetch failed while preserving overview: "

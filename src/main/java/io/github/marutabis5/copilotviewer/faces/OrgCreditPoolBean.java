@@ -152,9 +152,14 @@ public class OrgCreditPoolBean implements Serializable {
         return error;
     }
 
-    /** {@code true} when the overview loaded successfully but the usage trend chart fetch failed. */
+    /** {@code true} when the overview loaded successfully but the latest usage trend chart fetch failed. */
     public boolean isChartUnavailable() {
-        return creditPool != null && dailyUsageReport == null;
+        return creditPool != null && (dailyUsageReport == null || chartErrorMessage != null);
+    }
+
+    /** {@code true} when chart data is available to render (including a retained chart after a partial refresh failure). */
+    public boolean isChartDataAvailable() {
+        return creditPool != null && dailyUsageReport != null;
     }
 
     /**
@@ -239,6 +244,7 @@ public class OrgCreditPoolBean implements Serializable {
     // =========================================================================
 
     private void loadOverview(YearMonth targetYearMonth, boolean forceRefresh) {
+        MonthlyUsageReport previousDailyReport = forceRefresh ? dailyUsageReport : null;
         if (!forceRefresh) {
             creditPool = null;
             dailyUsageReport = null;
@@ -250,7 +256,15 @@ public class OrgCreditPoolBean implements Serializable {
             CopilotUsageService.OrgCreditPoolPageData pageData =
                     usageService.getOrgCreditPoolPageData(targetYearMonth, forceRefresh);
             creditPool = pageData.overview();
-            dailyUsageReport = pageData.dailyUsageReport();
+            if (pageData.dailyUsageReport() != null) {
+                dailyUsageReport = pageData.dailyUsageReport();
+            } else if (forceRefresh
+                    && previousDailyReport != null
+                    && previousDailyReport.getYearMonth().equals(targetYearMonth)) {
+                dailyUsageReport = previousDailyReport;
+            } else {
+                dailyUsageReport = null;
+            }
             if (pageData.isChartUnavailable()) {
                 String detail = (pageData.chartErrorDetail() != null
                         && !pageData.chartErrorDetail().isBlank())
