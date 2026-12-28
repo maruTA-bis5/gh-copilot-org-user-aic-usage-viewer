@@ -30,10 +30,8 @@ class UsageBeanTest {
     @Test
     void userBudgetSummaryIsCurrentMonthOnly() {
         YearMonth currentMonth = YearMonth.now(ZoneOffset.UTC);
-        MonthlyUsageReport currentReport = new MonthlyUsageReport(
-                "org", "alice", currentMonth, List.of(), Instant.EPOCH);
-        MonthlyUsageReport pastReport = new MonthlyUsageReport(
-                "org", "alice", currentMonth.minusMonths(1), List.of(), Instant.EPOCH);
+        MonthlyUsageReport currentReport = report(currentMonth, List.of(), null, false, UsageDataSource.API);
+        MonthlyUsageReport pastReport = report(currentMonth.minusMonths(1), List.of(), null, false, UsageDataSource.API);
 
         assertThat(beanWithReport(currentReport, mock(FacesContext.class)).isCurrentMonth()).isTrue();
         assertThat(beanWithReport(pastReport, mock(FacesContext.class)).isCurrentMonth()).isFalse();
@@ -61,8 +59,8 @@ class UsageBeanTest {
         YearMonth month = YearMonth.of(2026, 11);
         UsageItem item = new UsageItem("Copilot", "AI Credits", "gpt-4o",
                 "credits", 100, 0, 100, 1.0);
-        MonthlyUsageReport report = new MonthlyUsageReport("org", "alice", month,
-                List.of(new DailyUsage(month.atDay(1), List.of(item))), Instant.EPOCH, null, true);
+        MonthlyUsageReport report = report(month,
+                List.of(new DailyUsage(month.atDay(1), List.of(item))), null, true, UsageDataSource.API);
         FacesContext facesContext = mock(FacesContext.class);
 
         UsageBean bean = beanWithReport(report, facesContext);
@@ -82,8 +80,7 @@ class UsageBeanTest {
     @Test
     void unavailableAllocationIsVisibleBeforeFirstUsage() {
         YearMonth month = YearMonth.of(2026, 11);
-        MonthlyUsageReport report = new MonthlyUsageReport("org", "alice", month,
-                List.of(), Instant.EPOCH, null, true);
+        MonthlyUsageReport report = report(month, List.of(), null, true, UsageDataSource.API);
 
         UsageBean bean = beanWithReport(report, mock(FacesContext.class));
 
@@ -101,23 +98,17 @@ class UsageBeanTest {
         assertThat(emptyBean.getDataSourceDisplay()).isEmpty();
         assertThat(emptyBean.isCanRefetch()).isFalse();
 
-        MonthlyUsageReport pastDb = new MonthlyUsageReport(
-                "org", "alice", pastMonth, List.of(), Instant.EPOCH,
-                null, false, null, null, false, false, false, UsageDataSource.DATABASE);
+        MonthlyUsageReport pastDb = report(pastMonth, List.of(), null, false, UsageDataSource.DATABASE);
         UsageBean pastDbBean = beanWithReport(pastDb, currentMonth, mock(FacesContext.class));
         assertThat(pastDbBean.getDataSourceDisplay()).isEqualTo("Database");
         assertThat(pastDbBean.isCanRefetch()).isTrue();
 
-        MonthlyUsageReport pastApi = new MonthlyUsageReport(
-                "org", "alice", pastMonth, List.of(), Instant.EPOCH,
-                null, false, null, null, false, false, false, UsageDataSource.API);
+        MonthlyUsageReport pastApi = report(pastMonth, List.of(), null, false, UsageDataSource.API);
         UsageBean pastApiBean = beanWithReport(pastApi, currentMonth, mock(FacesContext.class));
         assertThat(pastApiBean.getDataSourceDisplay()).isEqualTo("GitHub API");
         assertThat(pastApiBean.isCanRefetch()).isFalse();
 
-        MonthlyUsageReport currentDb = new MonthlyUsageReport(
-                "org", "alice", currentMonth, List.of(), Instant.EPOCH,
-                null, false, null, null, false, false, false, UsageDataSource.DATABASE);
+        MonthlyUsageReport currentDb = report(currentMonth, List.of(), null, false, UsageDataSource.DATABASE);
         UsageBean currentDbBean = beanWithReport(currentDb, currentMonth, mock(FacesContext.class));
         assertThat(currentDbBean.isCanRefetch()).isFalse();
     }
@@ -134,7 +125,7 @@ class UsageBeanTest {
                 null, false, null, null, false, false, false, UsageDataSource.API);
 
         CopilotUsageService service = mock(CopilotUsageService.class);
-        when(service.findUsage("alice", pastMonth.toString())).thenReturn(dbReport);
+        when(service.findUsage("alice", pastMonth.toString(), false)).thenReturn(dbReport);
         when(service.findUsage("alice", pastMonth.toString(), true)).thenReturn(refreshedReport);
 
         UsageBean bean = beanWithFixedCurrentMonth(currentMonth);
@@ -161,10 +152,10 @@ class UsageBeanTest {
     @Test
     void forceRefreshIsNoOpWhenNotRefetchable() {
         YearMonth currentMonth = YearMonth.of(2026, 8);
-        MonthlyUsageReport apiReport = new MonthlyUsageReport(
-                "org", "alice", currentMonth.minusMonths(1), List.of(), Instant.EPOCH);
+        MonthlyUsageReport apiReport = report(
+                currentMonth.minusMonths(1), List.of(), null, false, UsageDataSource.API);
         CopilotUsageService service = mock(CopilotUsageService.class);
-        when(service.findUsage("alice", currentMonth.minusMonths(1).toString())).thenReturn(apiReport);
+        when(service.findUsage("alice", currentMonth.minusMonths(1).toString(), false)).thenReturn(apiReport);
 
         UsageBean bean = beanWithFixedCurrentMonth(currentMonth);
         bean.usageService = service;
@@ -178,7 +169,7 @@ class UsageBeanTest {
             bean.forceRefresh();
         }
 
-        verify(service).findUsage("alice", currentMonth.minusMonths(1).toString());
+        verify(service).findUsage("alice", currentMonth.minusMonths(1).toString(), false);
         verifyNoMoreInteractions(service);
     }
 
@@ -191,7 +182,7 @@ class UsageBeanTest {
                 null, false, null, null, false, false, false, UsageDataSource.DATABASE);
 
         CopilotUsageService service = mock(CopilotUsageService.class);
-        when(service.findUsage("alice", pastMonth.toString())).thenReturn(dbReport);
+        when(service.findUsage("alice", pastMonth.toString(), false)).thenReturn(dbReport);
         when(service.findUsage("alice", pastMonth.toString(), true))
                 .thenThrow(new GitHubApiException(503, "Service unavailable"));
 
@@ -218,8 +209,7 @@ class UsageBeanTest {
 
     private static UsageBean beanWithAllocation(BigDecimal includedCredits) {
         YearMonth month = YearMonth.of(2026, 11);
-        MonthlyUsageReport report = new MonthlyUsageReport("org", "alice", month,
-                List.of(), Instant.EPOCH, includedCredits);
+        MonthlyUsageReport report = report(month, List.of(), includedCredits, false, UsageDataSource.API);
         return beanWithReport(report, mock(FacesContext.class));
     }
 
@@ -232,7 +222,7 @@ class UsageBeanTest {
                                             FacesContext facesContext) {
         YearMonth month = report.getYearMonth();
         CopilotUsageService service = mock(CopilotUsageService.class);
-        when(service.findUsage("alice", month.toString())).thenReturn(report);
+        when(service.findUsage("alice", month.toString(), false)).thenReturn(report);
         UsageBean bean = beanWithFixedCurrentMonth(currentMonth);
         bean.usageService = service;
         bean.setLogin("alice");
@@ -242,6 +232,17 @@ class UsageBeanTest {
             bean.restoreFromParams();
         }
         return bean;
+    }
+
+    private static MonthlyUsageReport report(YearMonth month,
+                                             List<DailyUsage> dailyUsages,
+                                             BigDecimal includedCredits,
+                                             boolean includedCreditsUnavailable,
+                                             UsageDataSource dataSource) {
+        return new MonthlyUsageReport(
+                "org", "alice", month, dailyUsages, Instant.EPOCH,
+                includedCredits, includedCreditsUnavailable,
+                null, null, false, false, false, dataSource);
     }
 
     private static UsageBean beanWithFixedCurrentMonth(YearMonth currentMonth) {

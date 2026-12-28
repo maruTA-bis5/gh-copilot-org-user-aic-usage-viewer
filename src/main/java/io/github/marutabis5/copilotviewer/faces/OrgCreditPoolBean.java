@@ -154,9 +154,7 @@ public class OrgCreditPoolBean implements Serializable {
         error = false;
 
         try {
-            OrgCreditPoolOverview loaded = forceRefresh
-                    ? usageService.getOrgCreditPoolOverview(targetYearMonth, true)
-                    : usageService.getOrgCreditPoolOverview(targetYearMonth);
+            OrgCreditPoolOverview loaded = usageService.getOrgCreditPoolOverview(targetYearMonth, forceRefresh);
             creditPool = loaded;
         } catch (ValidationException e) {
             error = true;

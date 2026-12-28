@@ -28,7 +28,7 @@ class OrgCreditPoolBeanTest {
     @Test
     void missingMonth_defaultsToCurrentMonthAndExposesCapacity() {
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH))
+        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH, false))
                 .thenReturn(overview(CURRENT_MONTH, BigDecimal.TEN));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -43,7 +43,7 @@ class OrgCreditPoolBeanTest {
     void pastMonth_hidesCapacity() {
         YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(pastMonth))
+        when(usageService.getOrgCreditPoolOverview(pastMonth, false))
                 .thenReturn(overview(pastMonth, null));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -59,7 +59,7 @@ class OrgCreditPoolBeanTest {
     @Test
     void currentMonth_with_unavailable_capacity_does_not_report_noData() {
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH))
+        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH, false))
                 .thenReturn(overview(CURRENT_MONTH, null));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -73,7 +73,7 @@ class OrgCreditPoolBeanTest {
     @Test
     void currentMonth_with_zero_capacity_and_no_budget_is_noData() {
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH))
+        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH, false))
                 .thenReturn(overview(CURRENT_MONTH, BigDecimal.ZERO));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -87,7 +87,7 @@ class OrgCreditPoolBeanTest {
     @Test
     void currentMonth_with_additional_budget_is_not_treated_as_noData() {
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH))
+        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH, false))
                 .thenReturn(overview(CURRENT_MONTH, BigDecimal.ZERO, new BigDecimal("10"), false));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -101,7 +101,7 @@ class OrgCreditPoolBeanTest {
     void dataSourceDisplayAndCanRefetchReflectProvenanceAndMonth() {
         YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(pastMonth))
+        when(usageService.getOrgCreditPoolOverview(pastMonth, false))
                 .thenReturn(overview(pastMonth, null, null, false, UsageDataSource.DATABASE));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -115,7 +115,7 @@ class OrgCreditPoolBeanTest {
         assertThat(bean.getDataSourceDisplay()).isEqualTo("Database");
         assertThat(bean.isCanRefetch()).isTrue();
 
-        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH))
+        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH, false))
                 .thenReturn(overview(CURRENT_MONTH, BigDecimal.TEN, null, false, UsageDataSource.API));
         bean.setYearMonth(CURRENT_MONTH);
         bean.restoreFromParams();
@@ -130,7 +130,7 @@ class OrgCreditPoolBeanTest {
         OrgCreditPoolOverview dbOverview = overview(pastMonth, null, null, false, UsageDataSource.DATABASE);
         OrgCreditPoolOverview refreshed = overview(pastMonth, null, BigDecimal.TEN, true, UsageDataSource.API);
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(pastMonth)).thenReturn(dbOverview);
+        when(usageService.getOrgCreditPoolOverview(pastMonth, false)).thenReturn(dbOverview);
         when(usageService.getOrgCreditPoolOverview(pastMonth, true)).thenReturn(refreshed);
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -151,7 +151,7 @@ class OrgCreditPoolBeanTest {
     void forceRefreshIsNoOpWhenNotRefetchable() {
         YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(pastMonth))
+        when(usageService.getOrgCreditPoolOverview(pastMonth, false))
                 .thenReturn(overview(pastMonth, null, null, false, UsageDataSource.API));
 
         OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
@@ -160,7 +160,7 @@ class OrgCreditPoolBeanTest {
         bean.restoreFromParams();
         bean.forceRefresh();
 
-        verify(usageService).getOrgCreditPoolOverview(pastMonth);
+        verify(usageService).getOrgCreditPoolOverview(pastMonth, false);
         verifyNoMoreInteractions(usageService);
     }
 
@@ -169,7 +169,7 @@ class OrgCreditPoolBeanTest {
         YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
         OrgCreditPoolOverview dbOverview = overview(pastMonth, null, null, false, UsageDataSource.DATABASE);
         CopilotUsageService usageService = mock(CopilotUsageService.class);
-        when(usageService.getOrgCreditPoolOverview(pastMonth)).thenReturn(dbOverview);
+        when(usageService.getOrgCreditPoolOverview(pastMonth, false)).thenReturn(dbOverview);
         when(usageService.getOrgCreditPoolOverview(pastMonth, true))
                 .thenThrow(new GitHubApiException(502, "Bad gateway"));
 

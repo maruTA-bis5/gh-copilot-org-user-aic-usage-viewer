@@ -1,5 +1,4 @@
 target/
-.git
 .gitignore
 .env
 .env.*
@@ -13,3 +12,4 @@ target/
 compose.yml
 Dockerfile
 README.md
+.env.example

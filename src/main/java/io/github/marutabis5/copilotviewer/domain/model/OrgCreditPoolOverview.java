@@ -41,38 +41,6 @@ public final class OrgCreditPoolOverview implements Serializable {
     private final UsageDataSource dataSource;
 
     /**
-     * Creates an overview and derives its included-pool and additional-budget metrics.
-     *
-     * @param org organization name
-     * @param yearMonth month covered by the overview
-     * @param totalGrossQuantity total gross credit quantity
-     * @param totalDiscountQuantity total included credit quantity
-     * @param totalNetQuantity total additional credit quantity
-     * @param totalNetAmount total cost of additional credits
-     * @param totalPoolCapacity included credit capacity, or {@code null} if unavailable
-     * @param additionalBudgetCredits configured additional-credit budget in AI credits,
-     *                                or {@code null} if unset
-     * @param preventFurtherUsage whether usage stops when the additional budget is exhausted
-     * @param fetchedAt time at which the source data was fetched
-     * @throws NullPointerException if any reference argument except
-     *         {@code totalPoolCapacity} and {@code additionalBudgetCredits} is {@code null}
-     */
-    public OrgCreditPoolOverview(String org,
-                                 YearMonth yearMonth,
-                                 BigDecimal totalGrossQuantity,
-                                 BigDecimal totalDiscountQuantity,
-                                 BigDecimal totalNetQuantity,
-                                 BigDecimal totalNetAmount,
-                                 BigDecimal totalPoolCapacity,
-                                 BigDecimal additionalBudgetCredits,
-                                 boolean preventFurtherUsage,
-                                 Instant fetchedAt) {
-        this(org, yearMonth, totalGrossQuantity, totalDiscountQuantity, totalNetQuantity,
-                totalNetAmount, totalPoolCapacity, additionalBudgetCredits,
-                preventFurtherUsage, fetchedAt, UsageDataSource.API);
-    }
-
-    /**
      * Creates an overview with explicit data-source provenance and derives its
      * included-pool and additional-budget metrics.
      *
@@ -140,19 +108,6 @@ public final class OrgCreditPoolOverview implements Serializable {
         this.creditBudgetOverage = additionalBudgetCredits == null
                 ? BigDecimal.ZERO
                 : totalNetQuantity.subtract(additionalBudgetCredits).max(BigDecimal.ZERO);
-    }
-
-    /** Creates an overview with no additional-credit budget configured. */
-    public OrgCreditPoolOverview(String org,
-                                 YearMonth yearMonth,
-                                 BigDecimal totalGrossQuantity,
-                                 BigDecimal totalDiscountQuantity,
-                                 BigDecimal totalNetQuantity,
-                                 BigDecimal totalNetAmount,
-                                 BigDecimal totalPoolCapacity,
-                                 Instant fetchedAt) {
-        this(org, yearMonth, totalGrossQuantity, totalDiscountQuantity, totalNetQuantity,
-                totalNetAmount, totalPoolCapacity, null, false, fetchedAt);
     }
 
     public String getOrg() { return org; }

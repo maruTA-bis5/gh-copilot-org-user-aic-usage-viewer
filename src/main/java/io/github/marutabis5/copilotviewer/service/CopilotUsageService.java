@@ -51,20 +51,6 @@ public class CopilotUsageService {
      * Validates inputs, selects the appropriate repository, fetches usage,
      * and logs structured audit information.
      *
-     * @param loginRaw     raw login string entered by the user (trimmed internally)
-     * @param yearMonthRaw raw year-month string in {@code YYYY-MM} format
-     * @return non-null {@link MonthlyUsageReport} (may be empty if no usage was recorded)
-     * @throws ValidationException  if any input fails validation
-     * @throws GitHubApiException   if the upstream API call fails after all retries
-     */
-    public MonthlyUsageReport findUsage(String loginRaw, String yearMonthRaw) {
-        return findUsage(loginRaw, yearMonthRaw, false);
-    }
-
-    /**
-     * Validates inputs, selects the appropriate repository, fetches usage,
-     * and logs structured audit information.
-     *
      * <p>When {@code forceRefresh} is {@code true} for a past month, the GitHub API
      * is queried directly and the cached database entry is overwritten. Current-month
      * lookups always query the GitHub API and are never persisted.</p>
@@ -133,19 +119,6 @@ public class CopilotUsageService {
                 elapsedMs);
 
         return report;
-    }
-
-    /**
-     * Fetches organization-wide AI credit usage, budget settings, and billing information,
-     * then computes pool capacity only for the current UTC month.
-     *
-     * @param yearMonth target year-month
-     * @return non-null {@link OrgCreditPoolOverview}
-     * @throws ValidationException  if the yearMonth input fails validation
-     * @throws GitHubApiException   if any upstream API call fails after all retries
-     */
-    public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth) {
-        return getOrgCreditPoolOverview(yearMonth, false);
     }
 
     /**

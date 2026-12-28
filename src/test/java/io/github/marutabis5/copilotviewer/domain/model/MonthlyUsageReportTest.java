@@ -15,10 +15,8 @@ class MonthlyUsageReportTest {
     @Test
     void unavailableAllocationIsDistinctFromAnUncalculatedAllocation() {
         YearMonth month = YearMonth.of(2026, 11);
-        MonthlyUsageReport uncalculated = new MonthlyUsageReport(
-                "org", "alice", month, List.of(), Instant.EPOCH);
-        MonthlyUsageReport unavailable = new MonthlyUsageReport(
-                "org", "alice", month, List.of(), Instant.EPOCH, null, true);
+        MonthlyUsageReport uncalculated = report(month, List.of(), null, false, null, null, false, false, false, UsageDataSource.API);
+        MonthlyUsageReport unavailable = report(month, List.of(), null, true, null, null, false, false, false, UsageDataSource.API);
 
         assertThat(uncalculated.isIncludedCreditsUnavailable()).isFalse();
         assertThat(unavailable.isIncludedCreditsUnavailable()).isTrue();
@@ -27,9 +25,9 @@ class MonthlyUsageReportTest {
 
     @Test
     void unavailableAllocationCannotHaveACreditValue() {
-        assertThatThrownBy(() -> new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
-                BigDecimal.ZERO, true))
+        assertThatThrownBy(() -> report(
+                YearMonth.of(2026, 11), List.of(), BigDecimal.ZERO, true,
+                null, null, false, false, false, UsageDataSource.API))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -40,9 +38,9 @@ class MonthlyUsageReportTest {
                 new UsageItem("Copilot", "AI Credits", "model", "credits",
                         20, 0, 12, 1)));
 
-        MonthlyUsageReport report = new MonthlyUsageReport(
-                "org", "alice", month, List.of(day), Instant.EPOCH,
-                null, false, BigDecimal.valueOf(25));
+        MonthlyUsageReport report = report(
+                month, List.of(day), null, false,
+                BigDecimal.valueOf(25), null, false, false, false, UsageDataSource.API);
 
         assertThat(report.isUserBudgetSet()).isTrue();
         assertThat(report.getUserBudgetCapacityCredits()).isEqualByComparingTo("25");
@@ -53,9 +51,9 @@ class MonthlyUsageReportTest {
 
     @Test
     void zeroCapacityBudgetIsExplicitlyBlockedAndShowsFullyUsedProgress() {
-        MonthlyUsageReport report = new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
-                null, false, BigDecimal.ZERO, null, false, false, true);
+        MonthlyUsageReport report = report(
+                YearMonth.of(2026, 11), List.of(), null, false,
+                BigDecimal.ZERO, null, false, false, true, UsageDataSource.API);
 
         assertThat(report.getRemainingUserBudgetCredits()).isZero();
         assertThat(report.getUserBudgetUsageRatePercent()).isEqualByComparingTo("100");
@@ -64,9 +62,9 @@ class MonthlyUsageReportTest {
 
     @Test
     void exhaustedBudgetDoesNotBlockWhenFurtherUsageIsAllowed() {
-        MonthlyUsageReport report = new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
-                null, false, BigDecimal.TEN, BigDecimal.TEN, false, false, false);
+        MonthlyUsageReport report = report(
+                YearMonth.of(2026, 11), List.of(), null, false,
+                BigDecimal.TEN, BigDecimal.TEN, false, false, false, UsageDataSource.API);
 
         assertThat(report.getUserBudgetUsageRatePercent()).isEqualByComparingTo("100");
         assertThat(report.isUserBudgetBlocked()).isFalse();
@@ -74,8 +72,9 @@ class MonthlyUsageReportTest {
 
     @Test
     void userBudgetMetricsAreUnavailableWhenNoBudgetIsSet() {
-        MonthlyUsageReport report = new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH);
+        MonthlyUsageReport report = report(
+                YearMonth.of(2026, 11), List.of(), null, false,
+                null, null, false, false, false, UsageDataSource.API);
 
         assertThat(report.isUserBudgetSet()).isFalse();
         assertThat(report.getUserBudgetCapacityCredits()).isNull();
@@ -85,9 +84,9 @@ class MonthlyUsageReportTest {
 
     @Test
     void universalBudgetUsesApiReportedPerUserConsumption() {
-        MonthlyUsageReport report = new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
-                null, false, BigDecimal.valueOf(1000), BigDecimal.valueOf(450), true, false, true);
+        MonthlyUsageReport report = report(
+                YearMonth.of(2026, 11), List.of(), null, false,
+                BigDecimal.valueOf(1000), BigDecimal.valueOf(450), true, false, true, UsageDataSource.API);
 
         assertThat(report.isUniversalBudget()).isTrue();
         assertThat(report.getRemainingUserBudgetCredits()).isEqualByComparingTo("550");
@@ -97,22 +96,21 @@ class MonthlyUsageReportTest {
 
     @Test
     void unavailableBudgetLookupIsDistinctFromNoBudget() {
-        MonthlyUsageReport unavailable = new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
-                null, false, null, null, false, true);
+        MonthlyUsageReport unavailable = report(
+                YearMonth.of(2026, 11), List.of(), null, false,
+                null, null, false, true, false, UsageDataSource.API);
 
         assertThat(unavailable.isUserBudgetLookupUnavailable()).isTrue();
         assertThat(unavailable.isUserBudgetSet()).isFalse();
     }
 
     @Test
-    void dataSourceDefaultsToApiAndParticipatesInEquality() {
+    void dataSourceParticipatesInEquality() {
         YearMonth month = YearMonth.of(2026, 11);
-        MonthlyUsageReport apiReport = new MonthlyUsageReport(
-                "org", "alice", month, List.of(), Instant.EPOCH);
-        MonthlyUsageReport dbReport = new MonthlyUsageReport(
-                "org", "alice", month, List.of(), Instant.EPOCH,
-                null, false, null, null, false, false, false, UsageDataSource.DATABASE);
+        MonthlyUsageReport apiReport = report(
+                month, List.of(), null, false, null, null, false, false, false, UsageDataSource.API);
+        MonthlyUsageReport dbReport = report(
+                month, List.of(), null, false, null, null, false, false, false, UsageDataSource.DATABASE);
 
         assertThat(apiReport.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(dbReport.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
@@ -122,9 +120,27 @@ class MonthlyUsageReportTest {
 
     @Test
     void nullDataSourceIsRejected() {
-        assertThatThrownBy(() -> new MonthlyUsageReport(
-                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
-                null, false, null, null, false, false, false, null))
+        assertThatThrownBy(() -> report(
+                YearMonth.of(2026, 11), List.of(), null, false,
+                null, null, false, false, false, null))
                 .isInstanceOf(NullPointerException.class);
+    }
+
+    private static MonthlyUsageReport report(YearMonth month,
+                                             List<DailyUsage> dailyUsages,
+                                             BigDecimal includedCredits,
+                                             boolean includedCreditsUnavailable,
+                                             BigDecimal userBudgetCapacityCredits,
+                                             BigDecimal userBudgetConsumedCredits,
+                                             boolean universalBudget,
+                                             boolean userBudgetLookupUnavailable,
+                                             boolean preventFurtherUserBudgetUsage,
+                                             UsageDataSource dataSource) {
+        return new MonthlyUsageReport(
+                "org", "alice", month, dailyUsages, Instant.EPOCH,
+                includedCredits, includedCreditsUnavailable,
+                userBudgetCapacityCredits, userBudgetConsumedCredits,
+                universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage,
+                dataSource);
     }
 }

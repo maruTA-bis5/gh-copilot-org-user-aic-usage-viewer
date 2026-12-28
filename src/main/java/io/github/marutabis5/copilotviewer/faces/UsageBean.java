@@ -83,9 +83,8 @@ public class UsageBean implements Serializable {
         }
 
         try {
-            MonthlyUsageReport loaded = forceRefresh
-                    ? usageService.findUsage(targetLogin, targetYearMonth.toString(), true)
-                    : usageService.findUsage(targetLogin, targetYearMonth.toString());
+            MonthlyUsageReport loaded = usageService.findUsage(
+                    targetLogin, targetYearMonth.toString(), forceRefresh);
             report = loaded;
             if (report.isIncludedCreditsUnavailable()) {
                 ctx.addMessage(null, new FacesMessage(

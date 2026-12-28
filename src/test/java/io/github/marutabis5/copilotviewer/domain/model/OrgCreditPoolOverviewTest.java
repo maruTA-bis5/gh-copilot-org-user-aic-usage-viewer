@@ -23,7 +23,8 @@ class OrgCreditPoolOverviewTest {
                 null,
                 BigDecimal.valueOf(10),
                 false,
-                Instant.EPOCH);
+                Instant.EPOCH,
+                UsageDataSource.API);
 
         assertThat(overview.isPoolCapacityAvailable()).isFalse();
         assertThat(overview.getTotalPoolCapacity()).isNull();
@@ -39,7 +40,8 @@ class OrgCreditPoolOverviewTest {
     void zero_pool_capacity_is_still_available() {
         OrgCreditPoolOverview overview = new OrgCreditPoolOverview(
                 "org", YearMonth.of(2026, 9), BigDecimal.ZERO, BigDecimal.ZERO,
-                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, Instant.EPOCH);
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, null, false,
+                Instant.EPOCH, UsageDataSource.API);
 
         assertThat(overview.isPoolCapacityAvailable()).isTrue();
         assertThat(overview.getTotalPoolCapacity()).isZero();
@@ -59,7 +61,8 @@ class OrgCreditPoolOverviewTest {
                 BigDecimal.valueOf(100),
                 BigDecimal.valueOf(10),
                 false,
-                Instant.EPOCH);
+                Instant.EPOCH,
+                UsageDataSource.API);
 
         assertThat(overview.isAdditionalBudgetSet()).isTrue();
         assertThat(overview.getAdditionalCreditsUsedWithinBudget()).isEqualByComparingTo("8");
@@ -81,7 +84,8 @@ class OrgCreditPoolOverviewTest {
                 BigDecimal.valueOf(100),
                 null,
                 false,
-                Instant.EPOCH);
+                Instant.EPOCH,
+                UsageDataSource.API);
 
         assertThat(overview.isAdditionalBudgetSet()).isFalse();
         assertThat(overview.getAdditionalCreditsUsedWithinBudget()).isEqualByComparingTo("0");
@@ -103,7 +107,8 @@ class OrgCreditPoolOverviewTest {
                 BigDecimal.valueOf(100),
                 BigDecimal.valueOf(10),
                 false,
-                Instant.EPOCH);
+                Instant.EPOCH,
+                UsageDataSource.API);
 
         assertThat(overview.getAdditionalCreditsUsedWithinBudget()).isEqualByComparingTo("10");
         assertThat(overview.getRemainingAdditionalCredits()).isEqualByComparingTo("0");
@@ -124,17 +129,19 @@ class OrgCreditPoolOverviewTest {
                 BigDecimal.valueOf(100),
                 BigDecimal.valueOf(10),
                 true,
-                Instant.EPOCH);
+                Instant.EPOCH,
+                UsageDataSource.API);
 
         assertThat(overview.getCreditBudgetOverage()).isEqualByComparingTo("4");
         assertThat(overview.isCreditBudgetOverageVisible()).isFalse();
     }
 
     @Test
-    void dataSourceDefaultsToApiAndParticipatesInEquality() {
+    void dataSourceParticipatesInEquality() {
         OrgCreditPoolOverview apiOverview = new OrgCreditPoolOverview(
                 "org", YearMonth.of(2026, 9), BigDecimal.TEN, BigDecimal.ONE,
-                BigDecimal.TEN, BigDecimal.ZERO, null, null, false, Instant.EPOCH);
+                BigDecimal.TEN, BigDecimal.ZERO, null, null, false, Instant.EPOCH,
+                UsageDataSource.API);
         OrgCreditPoolOverview dbOverview = new OrgCreditPoolOverview(
                 "org", YearMonth.of(2026, 9), BigDecimal.TEN, BigDecimal.ONE,
                 BigDecimal.TEN, BigDecimal.ZERO, null, null, false, Instant.EPOCH,

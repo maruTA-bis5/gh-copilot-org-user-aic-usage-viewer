@@ -7,12 +7,15 @@ import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository;
-import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.postgresql.ds.PGSimpleDataSource;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
@@ -20,12 +23,12 @@ import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,26 +41,45 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class DatabaseUsageRepositoryTest {
 
+    private static PostgreSQLContainer postgres;
+    private static PGSimpleDataSource pgDataSource;
+
     @Mock
     GitHubApiUsageRepository apiRepository;
 
-    private JdbcDataSource h2DataSource;
     private DatabaseUsageRepository repository;
 
-    @BeforeEach
-    void setUp() {
-        h2DataSource = new JdbcDataSource();
-        h2DataSource.setURL("jdbc:h2:mem:test_" + UUID.randomUUID()
-                + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1");
-        h2DataSource.setUser("sa");
-        h2DataSource.setPassword("");
+    @BeforeAll
+    static void startContainer() {
+        postgres = new PostgreSQLContainer("postgres:17-alpine");
+        postgres.start();
+
+        pgDataSource = new PGSimpleDataSource();
+        pgDataSource.setURL(postgres.getJdbcUrl());
+        pgDataSource.setUser(postgres.getUsername());
+        pgDataSource.setPassword(postgres.getPassword());
 
         DatabaseMigrationRunner migrationRunner = new DatabaseMigrationRunner();
-        migrationRunner.dataSource = h2DataSource;
+        migrationRunner.dataSource = pgDataSource;
         migrationRunner.onStart(new Object());
+    }
+
+    @AfterAll
+    static void stopContainer() {
+        if (postgres != null) {
+            postgres.stop();
+        }
+    }
+
+    @BeforeEach
+    void setUp() throws SQLException {
+        try (Connection conn = pgDataSource.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("TRUNCATE TABLE user_usage_items, user_fetch_manifest, org_pool_usage");
+        }
 
         repository = new DatabaseUsageRepository();
-        repository.dataSource = h2DataSource;
+        repository.dataSource = pgDataSource;
         repository.apiRepository = apiRepository;
     }
 
@@ -69,7 +91,7 @@ class DatabaseUsageRepositoryTest {
         UsageItem item2 = new UsageItem("Copilot", "AI Credits", "claude-3.5", "credits", 2.0, 0.0, 2.0, 0.5);
         UsageItem day2Item = new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 4.0, 4.0, 0.0, 0.0);
 
-        MonthlyUsageReport toSave = new MonthlyUsageReport(
+        MonthlyUsageReport toSave = report(
                 "My-Org", "Alice", ym,
                 List.of(
                         new DailyUsage(LocalDate.of(2025, 11, 2), List.of(day2Item)),
@@ -96,7 +118,7 @@ class DatabaseUsageRepositoryTest {
     void userReport_emptyMonthManifestHit_doesNotRequeryApi() {
         YearMonth ym = YearMonth.of(2025, 10);
         Instant fetchedAt = Instant.parse("2025-11-05T08:00:00Z");
-        MonthlyUsageReport emptyApiReport = new MonthlyUsageReport(
+        MonthlyUsageReport emptyApiReport = report(
                 "my-org", "bob", ym, List.of(), fetchedAt);
         when(apiRepository.findByOrgAndUserAndMonth("my-org", "bob", ym))
                 .thenReturn(emptyApiReport);
@@ -116,7 +138,7 @@ class DatabaseUsageRepositoryTest {
     void userReport_cacheKeysAreCaseInsensitive() {
         YearMonth ym = YearMonth.of(2025, 9);
         Instant fetchedAt = Instant.parse("2025-10-01T00:00:00Z");
-        MonthlyUsageReport saved = new MonthlyUsageReport(
+        MonthlyUsageReport saved = report(
                 "My-Org", "OctoCat", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(
                         new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 3, 1, 2, 0.5)))),
@@ -138,14 +160,14 @@ class DatabaseUsageRepositoryTest {
         Instant firstFetched = Instant.parse("2025-09-01T10:00:00Z");
         Instant secondFetched = Instant.parse("2025-09-02T11:00:00Z");
 
-        repository.save(new MonthlyUsageReport(
+        repository.save(report(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(
                         new UsageItem("Copilot", "AI Credits", "old-model", "credits", 10, 5, 5, 1.0)))),
                 firstFetched));
 
         UsageItem updatedItem = new UsageItem("Copilot", "AI Credits", "new-model", "credits", 20, 8, 12, 2.5);
-        repository.save(new MonthlyUsageReport(
+        repository.save(report(
                 "ORG", "ALICE", ym,
                 List.of(new DailyUsage(ym.atDay(5), List.of(updatedItem))),
                 secondFetched));
@@ -159,7 +181,7 @@ class DatabaseUsageRepositoryTest {
 
         // Overwriting with an empty report clears items while keeping the manifest entry
         Instant thirdFetched = Instant.parse("2025-09-03T12:00:00Z");
-        repository.save(new MonthlyUsageReport("org", "alice", ym, List.of(), thirdFetched));
+        repository.save(report("org", "alice", ym, List.of(), thirdFetched));
         MonthlyUsageReport cleared = repository.findByOrgAndUserAndMonth("org", "alice", ym);
 
         assertThat(cleared.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
@@ -173,21 +195,29 @@ class DatabaseUsageRepositoryTest {
         YearMonth ym = YearMonth.of(2025, 8);
         Instant fetchedAt = Instant.parse("2025-09-01T10:00:00Z");
         UsageItem cached = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 10, 5, 5, 1);
-        repository.save(new MonthlyUsageReport("org", "alice", ym,
+        repository.save(report("org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt));
 
         // Reject one replacement item at the database, after the replacement transaction starts.
-        try (var conn = h2DataSource.getConnection(); var statement = conn.createStatement()) {
-            statement.executeUpdate("ALTER TABLE user_usage_items ADD CHECK (model <> 'rejected-model')");
+        try (Connection conn = pgDataSource.getConnection(); Statement statement = conn.createStatement()) {
+            statement.executeUpdate(
+                    "ALTER TABLE user_usage_items ADD CONSTRAINT chk_reject_model CHECK (model <> 'rejected-model')");
         }
-        UsageItem valid = new UsageItem("Copilot", "AI Credits", "replacement", "credits", 20, 0, 20, 2);
-        UsageItem invalid = new UsageItem("Copilot", "AI Credits", "rejected-model", "credits", 30, 0, 30, 3);
-        MonthlyUsageReport replacement = new MonthlyUsageReport("org", "alice", ym,
-                List.of(new DailyUsage(ym.atDay(2), List.of(valid, invalid))), fetchedAt.plusSeconds(60));
+        try {
+            UsageItem valid = new UsageItem("Copilot", "AI Credits", "replacement", "credits", 20, 0, 20, 2);
+            UsageItem invalid = new UsageItem("Copilot", "AI Credits", "rejected-model", "credits", 30, 0, 30, 3);
+            MonthlyUsageReport replacement = report("org", "alice", ym,
+                    List.of(new DailyUsage(ym.atDay(2), List.of(valid, invalid))), fetchedAt.plusSeconds(60));
 
-        assertThatThrownBy(() -> repository.save(replacement))
-                .isInstanceOf(IllegalStateException.class)
-                .hasCauseInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> repository.save(replacement))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(SQLException.class);
+        } finally {
+            try (Connection conn = pgDataSource.getConnection(); Statement statement = conn.createStatement()) {
+                statement.executeUpdate(
+                        "ALTER TABLE user_usage_items DROP CONSTRAINT IF EXISTS chk_reject_model");
+            }
+        }
 
         MonthlyUsageReport loaded = repository.findByOrgAndUserAndMonth("org", "alice", ym);
         assertThat(loaded.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
@@ -205,17 +235,17 @@ class DatabaseUsageRepositoryTest {
         Instant fetchedAt = Instant.parse("2025-09-01T10:00:00Z");
         UsageItem cached = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 10, 5, 5, 1);
         List<MonthlyUsageReport> neighbors = List.of(
-                new MonthlyUsageReport("other-org", "alice", ym,
+                report("other-org", "alice", ym,
                         List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt),
-                new MonthlyUsageReport("org", "bob", ym,
+                report("org", "bob", ym,
                         List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt),
-                new MonthlyUsageReport("org", "alice", ym.minusMonths(1),
+                report("org", "alice", ym.minusMonths(1),
                         List.of(new DailyUsage(ym.minusMonths(1).atDay(1), List.of(cached))), fetchedAt));
         neighbors.forEach(repository::save);
-        repository.save(new MonthlyUsageReport("org", "alice", ym,
+        repository.save(report("org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt));
 
-        repository.save(new MonthlyUsageReport("org", "alice", ym, List.of(), fetchedAt.plusSeconds(60)));
+        repository.save(report("org", "alice", ym, List.of(), fetchedAt.plusSeconds(60)));
 
         assertThat(repository.findByOrgAndUserAndMonth("org", "alice", ym).isEmpty()).isTrue();
         for (MonthlyUsageReport neighbor : neighbors) {
@@ -249,7 +279,7 @@ class DatabaseUsageRepositoryTest {
         YearMonth ym = YearMonth.of(2025, 7);
         Instant fetchedAt = Instant.parse("2025-08-01T00:00:00Z");
         UsageItem item = new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 15, 10, 5, 0.75);
-        MonthlyUsageReport apiReport = new MonthlyUsageReport(
+        MonthlyUsageReport apiReport = report(
                 "org", "carol", ym, List.of(new DailyUsage(ym.atDay(3), List.of(item))), fetchedAt);
         when(apiRepository.findByOrgAndUserAndMonth("org", "carol", ym)).thenReturn(apiReport);
 
@@ -267,7 +297,7 @@ class DatabaseUsageRepositoryTest {
     void orgPool_roundTripWithAdditionalBudget_neverPersistsCapacity() {
         YearMonth ym = YearMonth.of(2025, 6);
         Instant fetchedAt = Instant.parse("2025-07-01T09:15:30.654321Z");
-        OrgCreditPoolOverview toSave = new OrgCreditPoolOverview(
+        OrgCreditPoolOverview toSave = overview(
                 "My-Org", ym,
                 new BigDecimal("1234.5678"),
                 new BigDecimal("1000.1234"),
@@ -300,7 +330,7 @@ class DatabaseUsageRepositoryTest {
     void orgPool_roundTripWithoutAdditionalBudget_preservesNull() {
         YearMonth ym = YearMonth.of(2025, 5);
         Instant fetchedAt = Instant.parse("2025-06-01T00:00:00Z");
-        OrgCreditPoolOverview toSave = new OrgCreditPoolOverview(
+        OrgCreditPoolOverview toSave = overview(
                 "org", ym,
                 new BigDecimal("10.5"),
                 new BigDecimal("5.0"),
@@ -326,7 +356,7 @@ class DatabaseUsageRepositoryTest {
     void orgPool_cacheMissFetchesFromApiPersistsAndSubsequentSaveOverwrites() {
         YearMonth ym = YearMonth.of(2025, 4);
         Instant firstFetched = Instant.parse("2025-05-01T00:00:00Z");
-        OrgCreditPoolOverview apiOverview = new OrgCreditPoolOverview(
+        OrgCreditPoolOverview apiOverview = overview(
                 "Org", ym,
                 new BigDecimal("100"),
                 new BigDecimal("80"),
@@ -348,7 +378,7 @@ class DatabaseUsageRepositoryTest {
         verify(apiRepository, times(1)).findOrgCreditPoolUsage("Org", ym);
 
         Instant secondFetched = Instant.parse("2025-05-02T00:00:00Z");
-        repository.save(new OrgCreditPoolOverview(
+        repository.save(overview(
                 "org", ym,
                 new BigDecimal("250"),
                 new BigDecimal("150"),
@@ -378,14 +408,14 @@ class DatabaseUsageRepositoryTest {
         UsageItem equalTsItem = new UsageItem("Copilot", "AI Credits", "equal-ts", "credits", 30, 10, 20, 3.0);
         UsageItem newestItem = new UsageItem("Copilot", "AI Credits", "newest", "credits", 40, 10, 30, 4.0);
 
-        MonthlyUsageReport savedNewer = repository.save(new MonthlyUsageReport(
+        MonthlyUsageReport savedNewer = repository.save(report(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(2), List.of(newerItem))), t2));
         assertThat(savedNewer.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(savedNewer.getFetchedAt()).isEqualTo(t2);
 
         // Strictly older snapshot must be ignored and return the stored newer DATABASE snapshot
-        MonthlyUsageReport staleResult = repository.save(new MonthlyUsageReport(
+        MonthlyUsageReport staleResult = repository.save(report(
                 "Org", "Alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(staleItem))), t1));
         assertThat(staleResult.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
@@ -403,7 +433,7 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterStale.getDailyUsages().get(0).getItems()).containsExactly(newerItem);
 
         // Equal timestamp updates and returns incoming snapshot
-        MonthlyUsageReport equalResult = repository.save(new MonthlyUsageReport(
+        MonthlyUsageReport equalResult = repository.save(report(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(3), List.of(equalTsItem))), t2));
         assertThat(equalResult.getDataSource()).isEqualTo(UsageDataSource.API);
@@ -413,7 +443,7 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterEqual.getDailyUsages().get(0).getItems()).containsExactly(equalTsItem);
 
         // Newer timestamp updates and returns incoming snapshot
-        MonthlyUsageReport newerResult = repository.save(new MonthlyUsageReport(
+        MonthlyUsageReport newerResult = repository.save(report(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(4), List.of(newestItem))), t3));
         assertThat(newerResult.getDataSource()).isEqualTo(UsageDataSource.API);
@@ -430,14 +460,14 @@ class DatabaseUsageRepositoryTest {
         Instant t2 = Instant.parse("2025-05-02T00:00:00Z");
         Instant t3 = Instant.parse("2025-05-03T00:00:00Z");
 
-        OrgCreditPoolOverview savedNewer = repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview savedNewer = repository.save(overview(
                 "org", ym,
                 new BigDecimal("200"), new BigDecimal("100"), new BigDecimal("100"), new BigDecimal("20"),
                 null, new BigDecimal("500"), true, t2));
         assertThat(savedNewer.getDataSource()).isEqualTo(UsageDataSource.API);
 
         // Strictly older snapshot must be ignored and return stored newer DATABASE snapshot
-        OrgCreditPoolOverview staleResult = repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview staleResult = repository.save(overview(
                 "Org", ym,
                 new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
                 null, null, false, t1));
@@ -455,7 +485,7 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterStale.isPreventFurtherUsage()).isTrue();
 
         // Equal timestamp updates
-        OrgCreditPoolOverview equalResult = repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview equalResult = repository.save(overview(
                 "org", ym,
                 new BigDecimal("220"), new BigDecimal("110"), new BigDecimal("110"), new BigDecimal("22"),
                 null, new BigDecimal("600"), false, t2));
@@ -468,7 +498,7 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterEqual.isPreventFurtherUsage()).isFalse();
 
         // Newer timestamp updates
-        OrgCreditPoolOverview newerResult = repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview newerResult = repository.save(overview(
                 "org", ym,
                 new BigDecimal("300"), new BigDecimal("150"), new BigDecimal("150"), new BigDecimal("30"),
                 null, null, true, t3));
@@ -492,13 +522,13 @@ class DatabaseUsageRepositoryTest {
         AtomicBoolean injected = new AtomicBoolean(false);
         repository.dataSource = injectBeforeFirstInsert("INSERT INTO user_fetch_manifest", injected, () -> {
             DatabaseUsageRepository competitor = new DatabaseUsageRepository();
-            competitor.dataSource = h2DataSource;
-            competitor.save(new MonthlyUsageReport(
+            competitor.dataSource = pgDataSource;
+            competitor.save(report(
                     "org", "alice", ym,
                     List.of(new DailyUsage(ym.atDay(10), List.of(competingItem))), newer));
         });
 
-        MonthlyUsageReport result = repository.save(new MonthlyUsageReport(
+        MonthlyUsageReport result = repository.save(report(
                 "Org", "Alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(losingItem))), older));
 
@@ -522,13 +552,13 @@ class DatabaseUsageRepositoryTest {
         AtomicBoolean injected = new AtomicBoolean(false);
         repository.dataSource = injectBeforeFirstInsert("INSERT INTO user_fetch_manifest", injected, () -> {
             DatabaseUsageRepository competitor = new DatabaseUsageRepository();
-            competitor.dataSource = h2DataSource;
-            competitor.save(new MonthlyUsageReport(
+            competitor.dataSource = pgDataSource;
+            competitor.save(report(
                     "org", "alice", ym,
                     List.of(new DailyUsage(ym.atDay(1), List.of(competingItem))), older));
         });
 
-        MonthlyUsageReport incoming = new MonthlyUsageReport(
+        MonthlyUsageReport incoming = report(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(10), List.of(winningItem))), newer);
         MonthlyUsageReport result = repository.save(incoming);
@@ -551,14 +581,14 @@ class DatabaseUsageRepositoryTest {
         AtomicBoolean injected = new AtomicBoolean(false);
         repository.dataSource = injectBeforeFirstInsert("INSERT INTO org_pool_usage", injected, () -> {
             DatabaseUsageRepository competitor = new DatabaseUsageRepository();
-            competitor.dataSource = h2DataSource;
-            competitor.save(new OrgCreditPoolOverview(
+            competitor.dataSource = pgDataSource;
+            competitor.save(overview(
                     "org", ym,
                     new BigDecimal("400"), new BigDecimal("200"), new BigDecimal("200"), new BigDecimal("40"),
                     null, new BigDecimal("1000"), true, newer));
         });
 
-        OrgCreditPoolOverview result = repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview result = repository.save(overview(
                 "Org", ym,
                 new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
                 null, null, false, older));
@@ -581,14 +611,14 @@ class DatabaseUsageRepositoryTest {
         AtomicBoolean injected = new AtomicBoolean(false);
         repository.dataSource = injectBeforeFirstInsert("INSERT INTO org_pool_usage", injected, () -> {
             DatabaseUsageRepository competitor = new DatabaseUsageRepository();
-            competitor.dataSource = h2DataSource;
-            competitor.save(new OrgCreditPoolOverview(
+            competitor.dataSource = pgDataSource;
+            competitor.save(overview(
                     "org", ym,
                     new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
                     null, null, false, older));
         });
 
-        OrgCreditPoolOverview incoming = new OrgCreditPoolOverview(
+        OrgCreditPoolOverview incoming = overview(
                 "org", ym,
                 new BigDecimal("400"), new BigDecimal("200"), new BigDecimal("200"), new BigDecimal("40"),
                 null, new BigDecimal("1000"), true, newer);
@@ -611,10 +641,10 @@ class DatabaseUsageRepositoryTest {
                 new Class<?>[]{DataSource.class},
                 (proxy, method, args) -> {
                     if ("getConnection".equals(method.getName()) && (args == null || args.length == 0)) {
-                        Connection realConn = h2DataSource.getConnection();
+                        Connection realConn = pgDataSource.getConnection();
                         return wrapConnection(realConn, sqlPrefix, injected, competingCommit);
                     }
-                    return invokeUnwrapping(h2DataSource, method, args);
+                    return invokeUnwrapping(pgDataSource, method, args);
                 });
     }
 
@@ -657,5 +687,31 @@ class DatabaseUsageRepositoryTest {
 
         assertThat(actual).isSameAs(expected);
         verify(apiRepository).findCopilotBillingInfo("org");
+    }
+
+    private static MonthlyUsageReport report(String org,
+                                             String login,
+                                             YearMonth yearMonth,
+                                             List<DailyUsage> dailyUsages,
+                                             Instant fetchedAt) {
+        return new MonthlyUsageReport(
+                org, login, yearMonth, dailyUsages, fetchedAt,
+                null, false, null, null, false, false, false, UsageDataSource.API);
+    }
+
+    private static OrgCreditPoolOverview overview(String org,
+                                                  YearMonth yearMonth,
+                                                  BigDecimal totalGrossQuantity,
+                                                  BigDecimal totalDiscountQuantity,
+                                                  BigDecimal totalNetQuantity,
+                                                  BigDecimal totalNetAmount,
+                                                  BigDecimal totalPoolCapacity,
+                                                  BigDecimal additionalBudgetCredits,
+                                                  boolean preventFurtherUsage,
+                                                  Instant fetchedAt) {
+        return new OrgCreditPoolOverview(
+                org, yearMonth, totalGrossQuantity, totalDiscountQuantity,
+                totalNetQuantity, totalNetAmount, totalPoolCapacity,
+                additionalBudgetCredits, preventFurtherUsage, fetchedAt, UsageDataSource.API);
     }
 }
