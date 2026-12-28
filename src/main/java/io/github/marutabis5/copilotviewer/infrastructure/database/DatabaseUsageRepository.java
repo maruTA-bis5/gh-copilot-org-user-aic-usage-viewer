@@ -76,6 +76,13 @@ public class DatabaseUsageRepository implements UsageRepository {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """;
 
+    private static final String SELECT_USER_MANIFEST_FOR_UPDATE_SQL = """
+            SELECT fetched_at
+            FROM user_fetch_manifest
+            WHERE org = ? AND login = ? AND year_month = ?
+            FOR UPDATE
+            """;
+
     private static final String UPDATE_USER_MANIFEST_SQL = """
             UPDATE user_fetch_manifest
             SET fetched_at = ?
@@ -97,6 +104,13 @@ public class DatabaseUsageRepository implements UsageRepository {
                    fetched_at
             FROM org_pool_usage
             WHERE org = ? AND year_month = ?
+            """;
+
+    private static final String SELECT_ORG_POOL_FOR_UPDATE_SQL = """
+            SELECT fetched_at
+            FROM org_pool_usage
+            WHERE org = ? AND year_month = ?
+            FOR UPDATE
             """;
 
     private static final String UPDATE_ORG_POOL_SQL = """
@@ -188,16 +202,21 @@ public class DatabaseUsageRepository implements UsageRepository {
         String orgKey = normalizeKey(report.getOrg());
         String loginKey = normalizeKey(report.getLogin());
         String ymKey = report.getYearMonth().toString();
-        OffsetDateTime fetchedAtUtc = report.getFetchedAt().atOffset(ZoneOffset.UTC);
+        Instant incomingFetchedAt = report.getFetchedAt();
+        OffsetDateTime fetchedAtUtc = incomingFetchedAt.atOffset(ZoneOffset.UTC);
 
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try (Connection conn = dataSource.getConnection()) {
-                boolean originalAutoCommit = conn.getAutoCommit();
-                conn.setAutoCommit(false);
-                Throwable primaryError = null;
-                try {
-                    // Lock/upsert manifest row first so concurrent saves for the same key serialize.
-                    upsertUserManifest(conn, orgKey, loginKey, ymKey, fetchedAtUtc);
+        runInTransactionWithUniqueRetry(
+                "Failed to save monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
+                conn -> {
+                    // Lock/upsert manifest row first so concurrent saves for the same key serialize
+                    // and strictly older snapshots never overwrite newer cached data.
+                    boolean applied = upsertUserManifestIfNotOlder(
+                            conn, orgKey, loginKey, ymKey, incomingFetchedAt, fetchedAtUtc);
+                    if (!applied) {
+                        LOG.debugf("Skipping stale monthly usage report for %s/%s %s (fetchedAt=%s)",
+                                orgKey, loginKey, ymKey, incomingFetchedAt);
+                        return;
+                    }
 
                     try (PreparedStatement deletePs = conn.prepareStatement(DELETE_USER_ITEMS_SQL)) {
                         deletePs.setString(1, orgKey);
@@ -233,7 +252,74 @@ public class DatabaseUsageRepository implements UsageRepository {
                             }
                         }
                     }
+                });
+    }
 
+    /**
+     * Upserts the monthly organization credit-pool totals and additional-budget snapshot,
+     * ignoring snapshots strictly older than the stored {@code fetched_at}.
+     * {@link OrgCreditPoolOverview#getTotalPoolCapacity()} is never persisted.
+     */
+    public void save(OrgCreditPoolOverview overview) {
+        Objects.requireNonNull(overview, "overview must not be null");
+
+        String orgKey = normalizeKey(overview.getOrg());
+        String ymKey = overview.getYearMonth().toString();
+        Instant incomingFetchedAt = overview.getFetchedAt();
+        OffsetDateTime fetchedAtUtc = incomingFetchedAt.atOffset(ZoneOffset.UTC);
+
+        runInTransactionWithUniqueRetry(
+                "Failed to save org pool usage for %s %s".formatted(orgKey, ymKey),
+                conn -> {
+                    Optional<Instant> storedFetchedAt = lockOrgPoolFetchedAt(conn, orgKey, ymKey);
+                    if (storedFetchedAt.isPresent()) {
+                        if (incomingFetchedAt.isBefore(storedFetchedAt.get())) {
+                            LOG.debugf("Skipping stale org pool usage for %s %s (incoming=%s < stored=%s)",
+                                    orgKey, ymKey, incomingFetchedAt, storedFetchedAt.get());
+                            return;
+                        }
+                        try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_ORG_POOL_SQL)) {
+                            updatePs.setBigDecimal(1, overview.getTotalGrossQuantity());
+                            updatePs.setBigDecimal(2, overview.getTotalDiscountQuantity());
+                            updatePs.setBigDecimal(3, overview.getTotalNetQuantity());
+                            updatePs.setBigDecimal(4, overview.getTotalNetAmount());
+                            setNullableBigDecimal(updatePs, 5, overview.getAdditionalBudgetCredits());
+                            updatePs.setBoolean(6, overview.isPreventFurtherUsage());
+                            updatePs.setObject(7, fetchedAtUtc);
+                            updatePs.setString(8, orgKey);
+                            updatePs.setString(9, ymKey);
+                            updatePs.executeUpdate();
+                        }
+                    } else {
+                        try (PreparedStatement insertPs = conn.prepareStatement(INSERT_ORG_POOL_SQL)) {
+                            insertPs.setString(1, orgKey);
+                            insertPs.setString(2, ymKey);
+                            insertPs.setBigDecimal(3, overview.getTotalGrossQuantity());
+                            insertPs.setBigDecimal(4, overview.getTotalDiscountQuantity());
+                            insertPs.setBigDecimal(5, overview.getTotalNetQuantity());
+                            insertPs.setBigDecimal(6, overview.getTotalNetAmount());
+                            setNullableBigDecimal(insertPs, 7, overview.getAdditionalBudgetCredits());
+                            insertPs.setBoolean(8, overview.isPreventFurtherUsage());
+                            insertPs.setObject(9, fetchedAtUtc);
+                            insertPs.executeUpdate();
+                        }
+                    }
+                });
+    }
+
+    @FunctionalInterface
+    private interface SqlTransactionAction {
+        void execute(Connection conn) throws SQLException;
+    }
+
+    private void runInTransactionWithUniqueRetry(String errorMessage, SqlTransactionAction action) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (Connection conn = dataSource.getConnection()) {
+                boolean originalAutoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                Throwable primaryError = null;
+                try {
+                    action.execute(conn);
                     conn.commit();
                     return;
                 } catch (Throwable ex) {
@@ -249,9 +335,7 @@ public class DatabaseUsageRepository implements UsageRepository {
                         continue;
                     }
                     if (ex instanceof SQLException sqlEx) {
-                        throw new IllegalStateException(
-                                "Failed to save monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
-                                sqlEx);
+                        throw new IllegalStateException(errorMessage, sqlEx);
                     }
                     throw ex;
                 } finally {
@@ -269,86 +353,69 @@ public class DatabaseUsageRepository implements UsageRepository {
                 if (attempt == 0 && isUniqueViolation(ex)) {
                     continue;
                 }
-                throw new IllegalStateException(
-                        "Failed to save monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
-                        ex);
+                throw new IllegalStateException(errorMessage, ex);
             }
         }
     }
 
-    /**
-     * Upserts the monthly organization credit-pool totals and additional-budget snapshot.
-     * {@link OrgCreditPoolOverview#getTotalPoolCapacity()} is never persisted.
-     */
-    public void save(OrgCreditPoolOverview overview) {
-        Objects.requireNonNull(overview, "overview must not be null");
+    private boolean upsertUserManifestIfNotOlder(Connection conn,
+                                                 String orgKey,
+                                                 String loginKey,
+                                                 String ymKey,
+                                                 Instant incomingFetchedAt,
+                                                 OffsetDateTime fetchedAtUtc) throws SQLException {
+        Optional<Instant> storedFetchedAt = lockUserManifestFetchedAt(conn, orgKey, loginKey, ymKey);
+        if (storedFetchedAt.isPresent()) {
+            if (incomingFetchedAt.isBefore(storedFetchedAt.get())) {
+                return false;
+            }
+            try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_USER_MANIFEST_SQL)) {
+                updatePs.setObject(1, fetchedAtUtc);
+                updatePs.setString(2, orgKey);
+                updatePs.setString(3, loginKey);
+                updatePs.setString(4, ymKey);
+                updatePs.executeUpdate();
+            }
+            return true;
+        }
+        try (PreparedStatement insertPs = conn.prepareStatement(INSERT_USER_MANIFEST_SQL)) {
+            insertPs.setString(1, orgKey);
+            insertPs.setString(2, loginKey);
+            insertPs.setString(3, ymKey);
+            insertPs.setObject(4, fetchedAtUtc);
+            insertPs.executeUpdate();
+        }
+        return true;
+    }
 
-        String orgKey = normalizeKey(overview.getOrg());
-        String ymKey = overview.getYearMonth().toString();
-        OffsetDateTime fetchedAtUtc = overview.getFetchedAt().atOffset(ZoneOffset.UTC);
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try (Connection conn = dataSource.getConnection()) {
-                int updated;
-                try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_ORG_POOL_SQL)) {
-                    updatePs.setBigDecimal(1, overview.getTotalGrossQuantity());
-                    updatePs.setBigDecimal(2, overview.getTotalDiscountQuantity());
-                    updatePs.setBigDecimal(3, overview.getTotalNetQuantity());
-                    updatePs.setBigDecimal(4, overview.getTotalNetAmount());
-                    setNullableBigDecimal(updatePs, 5, overview.getAdditionalBudgetCredits());
-                    updatePs.setBoolean(6, overview.isPreventFurtherUsage());
-                    updatePs.setObject(7, fetchedAtUtc);
-                    updatePs.setString(8, orgKey);
-                    updatePs.setString(9, ymKey);
-                    updated = updatePs.executeUpdate();
+    private Optional<Instant> lockUserManifestFetchedAt(Connection conn,
+                                                        String orgKey,
+                                                        String loginKey,
+                                                        String ymKey) throws SQLException {
+        try (PreparedStatement selectPs = conn.prepareStatement(SELECT_USER_MANIFEST_FOR_UPDATE_SQL)) {
+            selectPs.setString(1, orgKey);
+            selectPs.setString(2, loginKey);
+            selectPs.setString(3, ymKey);
+            try (ResultSet rs = selectPs.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
                 }
-
-                if (updated == 0) {
-                    try (PreparedStatement insertPs = conn.prepareStatement(INSERT_ORG_POOL_SQL)) {
-                        insertPs.setString(1, orgKey);
-                        insertPs.setString(2, ymKey);
-                        insertPs.setBigDecimal(3, overview.getTotalGrossQuantity());
-                        insertPs.setBigDecimal(4, overview.getTotalDiscountQuantity());
-                        insertPs.setBigDecimal(5, overview.getTotalNetQuantity());
-                        insertPs.setBigDecimal(6, overview.getTotalNetAmount());
-                        setNullableBigDecimal(insertPs, 7, overview.getAdditionalBudgetCredits());
-                        insertPs.setBoolean(8, overview.isPreventFurtherUsage());
-                        insertPs.setObject(9, fetchedAtUtc);
-                        insertPs.executeUpdate();
-                    }
-                }
-                return;
-            } catch (SQLException ex) {
-                if (attempt == 0 && isUniqueViolation(ex)) {
-                    continue;
-                }
-                throw new IllegalStateException(
-                        "Failed to save org pool usage for %s %s".formatted(orgKey, ymKey),
-                        ex);
+                return Optional.of(rs.getObject("fetched_at", OffsetDateTime.class).toInstant());
             }
         }
     }
 
-    private void upsertUserManifest(Connection conn,
-                                    String orgKey,
-                                    String loginKey,
-                                    String ymKey,
-                                    OffsetDateTime fetchedAtUtc) throws SQLException {
-        int updated;
-        try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_USER_MANIFEST_SQL)) {
-            updatePs.setObject(1, fetchedAtUtc);
-            updatePs.setString(2, orgKey);
-            updatePs.setString(3, loginKey);
-            updatePs.setString(4, ymKey);
-            updated = updatePs.executeUpdate();
-        }
-        if (updated == 0) {
-            try (PreparedStatement insertPs = conn.prepareStatement(INSERT_USER_MANIFEST_SQL)) {
-                insertPs.setString(1, orgKey);
-                insertPs.setString(2, loginKey);
-                insertPs.setString(3, ymKey);
-                insertPs.setObject(4, fetchedAtUtc);
-                insertPs.executeUpdate();
+    private Optional<Instant> lockOrgPoolFetchedAt(Connection conn,
+                                                   String orgKey,
+                                                   String ymKey) throws SQLException {
+        try (PreparedStatement selectPs = conn.prepareStatement(SELECT_ORG_POOL_FOR_UPDATE_SQL)) {
+            selectPs.setString(1, orgKey);
+            selectPs.setString(2, ymKey);
+            try (ResultSet rs = selectPs.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(rs.getObject("fetched_at", OffsetDateTime.class).toInstant());
             }
         }
     }

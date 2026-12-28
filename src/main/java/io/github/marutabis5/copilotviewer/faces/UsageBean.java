@@ -78,12 +78,15 @@ public class UsageBean implements Serializable {
 
     private void loadReport(String targetLogin, YearMonth targetYearMonth, boolean forceRefresh) {
         FacesContext ctx = FacesContext.getCurrentInstance();
-        report = null;
+        if (!forceRefresh) {
+            report = null;
+        }
 
         try {
-            report = forceRefresh
+            MonthlyUsageReport loaded = forceRefresh
                     ? usageService.findUsage(targetLogin, targetYearMonth.toString(), true)
                     : usageService.findUsage(targetLogin, targetYearMonth.toString());
+            report = loaded;
             if (report.isIncludedCreditsUnavailable()) {
                 ctx.addMessage(null, new FacesMessage(
                         FacesMessage.SEVERITY_WARN,

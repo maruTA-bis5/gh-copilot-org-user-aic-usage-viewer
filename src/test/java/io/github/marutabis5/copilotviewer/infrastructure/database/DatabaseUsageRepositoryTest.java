@@ -285,6 +285,101 @@ class DatabaseUsageRepositoryTest {
     }
 
     @Test
+    void userReport_olderSnapshotDoesNotOverwriteNewerCache_equalOrNewerDoes() {
+        YearMonth ym = YearMonth.of(2025, 8);
+        Instant t1 = Instant.parse("2025-09-01T10:00:00Z");
+        Instant t2 = Instant.parse("2025-09-02T10:00:00Z");
+        Instant t3 = Instant.parse("2025-09-03T10:00:00Z");
+
+        UsageItem newerItem = new UsageItem("Copilot", "AI Credits", "newer", "credits", 20, 8, 12, 2.5);
+        UsageItem staleItem = new UsageItem("Copilot", "AI Credits", "stale", "credits", 1, 1, 0, 0.0);
+        UsageItem equalTsItem = new UsageItem("Copilot", "AI Credits", "equal-ts", "credits", 30, 10, 20, 3.0);
+        UsageItem newestItem = new UsageItem("Copilot", "AI Credits", "newest", "credits", 40, 10, 30, 4.0);
+
+        repository.save(new MonthlyUsageReport(
+                "org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(2), List.of(newerItem))), t2));
+
+        // Strictly older snapshot must be ignored (neither manifest nor items change)
+        repository.save(new MonthlyUsageReport(
+                "org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(staleItem))), t1));
+
+        MonthlyUsageReport afterStale = repository.findByOrgAndUserAndMonth("org", "alice", ym);
+        assertThat(afterStale.getFetchedAt()).isEqualTo(t2);
+        assertThat(afterStale.getDailyUsages()).hasSize(1);
+        assertThat(afterStale.getDailyUsages().get(0).getDate()).isEqualTo(ym.atDay(2));
+        assertThat(afterStale.getDailyUsages().get(0).getItems()).containsExactly(newerItem);
+
+        // Equal timestamp updates
+        repository.save(new MonthlyUsageReport(
+                "org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(3), List.of(equalTsItem))), t2));
+
+        MonthlyUsageReport afterEqual = repository.findByOrgAndUserAndMonth("org", "alice", ym);
+        assertThat(afterEqual.getFetchedAt()).isEqualTo(t2);
+        assertThat(afterEqual.getDailyUsages().get(0).getItems()).containsExactly(equalTsItem);
+
+        // Newer timestamp updates
+        repository.save(new MonthlyUsageReport(
+                "org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(4), List.of(newestItem))), t3));
+
+        MonthlyUsageReport afterNewer = repository.findByOrgAndUserAndMonth("org", "alice", ym);
+        assertThat(afterNewer.getFetchedAt()).isEqualTo(t3);
+        assertThat(afterNewer.getDailyUsages().get(0).getItems()).containsExactly(newestItem);
+    }
+
+    @Test
+    void orgPool_olderSnapshotDoesNotOverwriteNewerCache_equalOrNewerDoes() {
+        YearMonth ym = YearMonth.of(2025, 4);
+        Instant t1 = Instant.parse("2025-05-01T00:00:00Z");
+        Instant t2 = Instant.parse("2025-05-02T00:00:00Z");
+        Instant t3 = Instant.parse("2025-05-03T00:00:00Z");
+
+        repository.save(new OrgCreditPoolOverview(
+                "org", ym,
+                new BigDecimal("200"), new BigDecimal("100"), new BigDecimal("100"), new BigDecimal("20"),
+                null, new BigDecimal("500"), true, t2));
+
+        // Strictly older snapshot must be ignored
+        repository.save(new OrgCreditPoolOverview(
+                "org", ym,
+                new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
+                null, null, false, t1));
+
+        OrgCreditPoolOverview afterStale = repository.findOrgCreditPoolUsage("org", ym);
+        assertThat(afterStale.getFetchedAt()).isEqualTo(t2);
+        assertThat(afterStale.getTotalGrossQuantity()).isEqualByComparingTo("200");
+        assertThat(afterStale.getAdditionalBudgetCredits()).isEqualByComparingTo("500");
+        assertThat(afterStale.isPreventFurtherUsage()).isTrue();
+
+        // Equal timestamp updates
+        repository.save(new OrgCreditPoolOverview(
+                "org", ym,
+                new BigDecimal("220"), new BigDecimal("110"), new BigDecimal("110"), new BigDecimal("22"),
+                null, new BigDecimal("600"), false, t2));
+
+        OrgCreditPoolOverview afterEqual = repository.findOrgCreditPoolUsage("org", ym);
+        assertThat(afterEqual.getFetchedAt()).isEqualTo(t2);
+        assertThat(afterEqual.getTotalGrossQuantity()).isEqualByComparingTo("220");
+        assertThat(afterEqual.getAdditionalBudgetCredits()).isEqualByComparingTo("600");
+        assertThat(afterEqual.isPreventFurtherUsage()).isFalse();
+
+        // Newer timestamp updates
+        repository.save(new OrgCreditPoolOverview(
+                "org", ym,
+                new BigDecimal("300"), new BigDecimal("150"), new BigDecimal("150"), new BigDecimal("30"),
+                null, null, true, t3));
+
+        OrgCreditPoolOverview afterNewer = repository.findOrgCreditPoolUsage("org", ym);
+        assertThat(afterNewer.getFetchedAt()).isEqualTo(t3);
+        assertThat(afterNewer.getTotalGrossQuantity()).isEqualByComparingTo("300");
+        assertThat(afterNewer.getAdditionalBudgetCredits()).isNull();
+        assertThat(afterNewer.isPreventFurtherUsage()).isTrue();
+    }
+
+    @Test
     void findCopilotBillingInfo_delegatesDirectlyToApi() {
         Optional<CopilotBillingInfo> expected = Optional.of(new CopilotBillingInfo(10, "business"));
         when(apiRepository.findCopilotBillingInfo("org")).thenReturn(expected);

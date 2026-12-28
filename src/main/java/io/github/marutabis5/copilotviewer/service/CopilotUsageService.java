@@ -80,7 +80,7 @@ public class CopilotUsageService {
         String login    = validateLogin(loginRaw);
         YearMonth ym    = validateYearMonth(yearMonthRaw);
         String orgValue = validateOrg(org);
-        boolean currentMonth = ym.equals(YearMonth.now(ZoneOffset.UTC));
+        boolean currentMonth = ym.equals(currentUtcMonth());
 
         LOG.infof("Usage query started: org=%s, user=%s, yearMonth=%s, forceRefresh=%s",
                 orgValue, login, ym, forceRefresh);
@@ -95,7 +95,9 @@ public class CopilotUsageService {
             report = repository.findByOrgAndUserAndMonth(orgValue, login, ym);
         }
 
-        if (currentMonth) {
+        // Re-check after usage fetch so a UTC month rollover does not attach
+        // current-month seat included credits to a now-historical report.
+        if (ym.equals(currentUtcMonth())) {
             Optional<BigDecimal> includedCredits = apiRepository.findCopilotBillingInfo(orgValue)
                     .map(billingInfo -> {
                         validatePlanType(billingInfo, ym);
@@ -162,7 +164,7 @@ public class CopilotUsageService {
     public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth, boolean forceRefresh) {
         YearMonth ym    = validateYearMonth(yearMonth);
         String orgValue = validateOrg(org);
-        boolean currentMonth = ym.equals(YearMonth.now(ZoneOffset.UTC));
+        boolean currentMonth = ym.equals(currentUtcMonth());
 
         LOG.infof("Org credit pool query started: org=%s, yearMonth=%s, forceRefresh=%s",
                 orgValue, ym, forceRefresh);
@@ -170,7 +172,8 @@ public class CopilotUsageService {
 
         CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
         BigDecimal poolCapacity = null;
-        if (currentMonth) {
+        // Re-check after billing lookup so a UTC month rollover leaves historical capacity unavailable.
+        if (ym.equals(currentUtcMonth())) {
             poolCapacity = apiRepository.findCopilotSeatAssignmentDates(orgValue).stream()
                     .map(date -> PoolCapacityCalculator.calculateSeatCredits(
                             billingInfo.getPlanType(), date, ym))
@@ -291,6 +294,10 @@ public class CopilotUsageService {
     // Repository selection
     // -------------------------------------------------------------------------
 
+    YearMonth currentUtcMonth() {
+        return YearMonth.now(ZoneOffset.UTC);
+    }
+
     /**
      * Returns the {@link UsageRepository} appropriate for the requested month.
      *
@@ -298,7 +305,7 @@ public class CopilotUsageService {
      * the current UTC month always uses {@link GitHubApiUsageRepository}.</p>
      */
     private UsageRepository selectRepository(YearMonth yearMonth) {
-        if (!yearMonth.equals(YearMonth.now(ZoneOffset.UTC))) {
+        if (!yearMonth.equals(currentUtcMonth())) {
             return databaseRepository;
         }
         return apiRepository;

@@ -148,13 +148,16 @@ public class OrgCreditPoolBean implements Serializable {
     // =========================================================================
 
     private void loadOverview(YearMonth targetYearMonth, boolean forceRefresh) {
-        creditPool = null;
+        if (!forceRefresh) {
+            creditPool = null;
+        }
         error = false;
 
         try {
-            creditPool = forceRefresh
+            OrgCreditPoolOverview loaded = forceRefresh
                     ? usageService.getOrgCreditPoolOverview(targetYearMonth, true)
                     : usageService.getOrgCreditPoolOverview(targetYearMonth);
+            creditPool = loaded;
         } catch (ValidationException e) {
             error = true;
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(

@@ -5,6 +5,7 @@ import io.github.marutabis5.copilotviewer.domain.model.DailyUsage;
 import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
+import io.github.marutabis5.copilotviewer.service.GitHubApiException;
 import jakarta.faces.application.FacesMessage;
 import jakarta.faces.context.FacesContext;
 import org.junit.jupiter.api.Test;
@@ -179,6 +180,40 @@ class UsageBeanTest {
 
         verify(service).findUsage("alice", currentMonth.minusMonths(1).toString());
         verifyNoMoreInteractions(service);
+    }
+
+    @Test
+    void forceRefreshFailureRetainsDisplayedCachedReportAndEmitsError() {
+        YearMonth currentMonth = YearMonth.of(2026, 8);
+        YearMonth pastMonth = currentMonth.minusMonths(1);
+        MonthlyUsageReport dbReport = new MonthlyUsageReport(
+                "org", "alice", pastMonth, List.of(), Instant.EPOCH,
+                null, false, null, null, false, false, false, UsageDataSource.DATABASE);
+
+        CopilotUsageService service = mock(CopilotUsageService.class);
+        when(service.findUsage("alice", pastMonth.toString())).thenReturn(dbReport);
+        when(service.findUsage("alice", pastMonth.toString(), true))
+                .thenThrow(new GitHubApiException(503, "Service unavailable"));
+
+        UsageBean bean = beanWithFixedCurrentMonth(currentMonth);
+        bean.usageService = service;
+        bean.setLogin("alice");
+        bean.setYearMonth(pastMonth);
+
+        FacesContext facesContext = mock(FacesContext.class);
+        try (var context = mockStatic(FacesContext.class)) {
+            context.when(FacesContext::getCurrentInstance).thenReturn(facesContext);
+            bean.restoreFromParams();
+            bean.forceRefresh();
+        }
+
+        assertThat(bean.getReport()).isSameAs(dbReport);
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("Database");
+        assertThat(bean.isCanRefetch()).isTrue();
+        ArgumentCaptor<FacesMessage> message = ArgumentCaptor.forClass(FacesMessage.class);
+        verify(facesContext).addMessage(isNull(), message.capture());
+        assertThat(message.getValue().getSeverity()).isEqualTo(FacesMessage.SEVERITY_ERROR);
+        assertThat(message.getValue().getSummary()).contains("503");
     }
 
     private static UsageBean beanWithAllocation(BigDecimal includedCredits) {

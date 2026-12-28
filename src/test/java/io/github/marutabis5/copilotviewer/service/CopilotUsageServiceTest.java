@@ -23,6 +23,7 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -508,6 +509,64 @@ class CopilotUsageServiceTest {
                 .isInstanceOf(GitHubApiException.class)
                 .extracting(e -> ((GitHubApiException) e).getHttpStatus()).isEqualTo(403);
         verify(apiRepository, never()).findOrgCreditPoolUsage(anyString(), any());
+    }
+
+    @Test
+    void findUsage_rechecksUtcMonthBeforeAttachingSeatIncludedCredits() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
+        AtomicReference<YearMonth> clockMonth = new AtomicReference<>(ym);
+        CopilotUsageService rolloverService = serviceWithClock(clockMonth);
+        MonthlyUsageReport apiReport = buildReport("octocat", ym, UsageDataSource.API);
+        when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym))
+                .thenAnswer(inv -> {
+                    // Simulate UTC month rolling over while usage fetch is in flight
+                    clockMonth.set(ym.plusMonths(1));
+                    return apiReport;
+                });
+
+        MonthlyUsageReport result = rolloverService.findUsage("octocat", ym.toString());
+
+        assertThat(result.getIncludedCredits()).isNull();
+        assertThat(result.isIncludedCreditsUnavailable()).isFalse();
+        verify(apiRepository, never()).findCopilotBillingInfo(anyString());
+        verify(apiRepository, never()).findCopilotSeatAssignmentDate(anyString(), anyString());
+    }
+
+    @Test
+    void getOrgCreditPoolOverview_rechecksUtcMonthBeforeComputingPoolCapacity() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
+        AtomicReference<YearMonth> clockMonth = new AtomicReference<>(ym);
+        CopilotUsageService rolloverService = serviceWithClock(clockMonth);
+        OrgCreditPoolOverview rawOverview = emptyOverview(ym);
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenAnswer(inv -> {
+                    // Simulate UTC month rolling over during billing lookup
+                    clockMonth.set(ym.plusMonths(1));
+                    return Optional.of(new CopilotBillingInfo(2, "business"));
+                });
+        when(databaseRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenReturn(rawOverview);
+
+        OrgCreditPoolOverview result = rolloverService.getOrgCreditPoolOverview(ym);
+
+        assertThat(result.isPoolCapacityAvailable()).isFalse();
+        assertThat(result.getTotalPoolCapacity()).isNull();
+        assertThat(result.getRemainingPool()).isNull();
+        assertThat(result.getUsageRatePercent()).isNull();
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+    }
+
+    private CopilotUsageService serviceWithClock(AtomicReference<YearMonth> clockMonth) {
+        CopilotUsageService custom = new CopilotUsageService() {
+            @Override
+            YearMonth currentUtcMonth() {
+                return clockMonth.get();
+            }
+        };
+        custom.apiRepository = apiRepository;
+        custom.databaseRepository = databaseRepository;
+        custom.org = TEST_ORG;
+        return custom;
     }
 
     private static OrgCreditPoolOverview emptyOverview(YearMonth ym) {

@@ -3,14 +3,20 @@ package io.github.marutabis5.copilotviewer.faces;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
+import io.github.marutabis5.copilotviewer.service.GitHubApiException;
+import jakarta.faces.application.FacesMessage;
+import jakarta.faces.context.FacesContext;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.YearMonth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -156,6 +162,36 @@ class OrgCreditPoolBeanTest {
 
         verify(usageService).getOrgCreditPoolOverview(pastMonth);
         verifyNoMoreInteractions(usageService);
+    }
+
+    @Test
+    void forceRefreshFailureRetainsDisplayedCachedOverviewAndEmitsError() {
+        YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
+        OrgCreditPoolOverview dbOverview = overview(pastMonth, null, null, false, UsageDataSource.DATABASE);
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolOverview(pastMonth)).thenReturn(dbOverview);
+        when(usageService.getOrgCreditPoolOverview(pastMonth, true))
+                .thenThrow(new GitHubApiException(502, "Bad gateway"));
+
+        OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
+        bean.usageService = usageService;
+        bean.setYearMonth(pastMonth);
+        bean.restoreFromParams();
+
+        FacesContext facesContext = mock(FacesContext.class);
+        try (var context = mockStatic(FacesContext.class)) {
+            context.when(FacesContext::getCurrentInstance).thenReturn(facesContext);
+            bean.forceRefresh();
+        }
+
+        assertThat(bean.getCreditPool()).isSameAs(dbOverview);
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("Database");
+        assertThat(bean.isCanRefetch()).isTrue();
+        assertThat(bean.isError()).isTrue();
+        ArgumentCaptor<FacesMessage> message = ArgumentCaptor.forClass(FacesMessage.class);
+        verify(facesContext).addMessage(isNull(), message.capture());
+        assertThat(message.getValue().getSeverity()).isEqualTo(FacesMessage.SEVERITY_ERROR);
+        assertThat(message.getValue().getSummary()).contains("502");
     }
 
     private static OrgCreditPoolOverview overview(YearMonth yearMonth, BigDecimal capacity) {
