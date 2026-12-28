@@ -222,6 +222,10 @@
                                              value="#{orgCreditPoolBean.usageChartJson}"
                                              extender="usageTrendChartExtender" />
                                 </div>
+
+                                <div class="fetch-time">
+                                    Source: #{orgCreditPoolBean.chartDataSourceDisplay} | Fetched at: #{orgCreditPoolBean.chartFetchedAtDisplay}
+                                </div>
                             </ui:fragment>
                         </p:outputPanel>
                     </p:panel>

@@ -22,6 +22,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
@@ -116,7 +118,7 @@ class DatabaseUsageRepositoryTest {
     }
 
     @Test
-    void userReport_emptyMonthManifestHit_doesNotRequeryApi() {
+    void userReport_emptyReportOnCacheMiss_isNotPersisted() throws SQLException {
         YearMonth ym = YearMonth.of(2025, 10);
         Instant fetchedAt = Instant.parse("2025-11-05T08:00:00Z");
         MonthlyUsageReport emptyApiReport = report(
@@ -129,10 +131,11 @@ class DatabaseUsageRepositoryTest {
 
         assertThat(first.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(first.isEmpty()).isTrue();
-        assertThat(second.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(second.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(second.isEmpty()).isTrue();
-        assertThat(second.getFetchedAt()).isEqualTo(fetchedAt);
-        verify(apiRepository, times(1)).findByOrgAndUserAndMonth("my-org", "bob", ym);
+        assertThat(countRows("user_fetch_manifest", "my-org", "bob", ym)).isZero();
+        assertThat(countRows("user_usage_items", "my-org", "bob", ym)).isZero();
+        verify(apiRepository, times(2)).findByOrgAndUserAndMonth("my-org", "bob", ym);
     }
 
     @Test
@@ -156,7 +159,7 @@ class DatabaseUsageRepositoryTest {
     }
 
     @Test
-    void userReport_saveOverwritesExistingItemsAndManifest() {
+    void userReport_saveOverwritesExistingItemsAndManifest() throws SQLException {
         YearMonth ym = YearMonth.of(2025, 8);
         Instant firstFetched = Instant.parse("2025-09-01T10:00:00Z");
         Instant secondFetched = Instant.parse("2025-09-02T11:00:00Z");
@@ -180,14 +183,42 @@ class DatabaseUsageRepositoryTest {
         assertThat(loaded.getDailyUsages().get(0).getDate()).isEqualTo(ym.atDay(5));
         assertThat(loaded.getDailyUsages().get(0).getItems()).containsExactly(updatedItem);
 
-        // Overwriting with an empty report clears items while keeping the manifest entry
+        // Overwriting with a newer empty report deletes both items and manifest row
         Instant thirdFetched = Instant.parse("2025-09-03T12:00:00Z");
-        repository.save(report("org", "alice", ym, List.of(), thirdFetched));
-        MonthlyUsageReport cleared = repository.findByOrgAndUserAndMonth("org", "alice", ym);
+        MonthlyUsageReport emptyResult = repository.save(report("org", "alice", ym, List.of(), thirdFetched));
 
-        assertThat(cleared.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
-        assertThat(cleared.isEmpty()).isTrue();
-        assertThat(cleared.getFetchedAt()).isEqualTo(thirdFetched);
+        assertThat(emptyResult.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(emptyResult.isEmpty()).isTrue();
+        assertThat(emptyResult.getFetchedAt()).isEqualTo(thirdFetched);
+        assertThat(countRows("user_fetch_manifest", "org", "alice", ym)).isZero();
+        assertThat(countRows("user_usage_items", "org", "alice", ym)).isZero();
+        verifyNoInteractions(apiRepository);
+    }
+
+    @Test
+    void userReport_staleEmptyReportDoesNotDeleteNewerCachedReport() throws SQLException {
+        YearMonth ym = YearMonth.of(2025, 8);
+        Instant older = Instant.parse("2025-09-01T10:00:00Z");
+        Instant newer = Instant.parse("2025-09-02T10:00:00Z");
+        UsageItem cachedItem = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 12, 6, 6, 1.5);
+
+        repository.save(report(
+                "org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(3), List.of(cachedItem))),
+                newer));
+
+        MonthlyUsageReport staleEmptyResult = repository.save(report("Org", "Alice", ym, List.of(), older));
+
+        assertThat(staleEmptyResult.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(staleEmptyResult.getOrg()).isEqualTo("Org");
+        assertThat(staleEmptyResult.getLogin()).isEqualTo("Alice");
+        assertThat(staleEmptyResult.getFetchedAt()).isEqualTo(newer);
+        assertThat(staleEmptyResult.getDailyUsages()).singleElement().satisfies(day -> {
+            assertThat(day.getDate()).isEqualTo(ym.atDay(3));
+            assertThat(day.getItems()).containsExactly(cachedItem);
+        });
+        assertThat(countRows("user_fetch_manifest", "org", "alice", ym)).isEqualTo(1);
+        assertThat(countRows("user_usage_items", "org", "alice", ym)).isEqualTo(1);
         verifyNoInteractions(apiRepository);
     }
 
@@ -231,7 +262,7 @@ class DatabaseUsageRepositoryTest {
     }
 
     @Test
-    void userReport_replacingOneKeyPreservesOtherOrgsUsersAndMonths() {
+    void userReport_replacingOneKeyPreservesOtherOrgsUsersAndMonths() throws SQLException {
         YearMonth ym = YearMonth.of(2025, 8);
         Instant fetchedAt = Instant.parse("2025-09-01T10:00:00Z");
         UsageItem cached = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 10, 5, 5, 1);
@@ -246,9 +277,11 @@ class DatabaseUsageRepositoryTest {
         repository.save(report("org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt));
 
-        repository.save(report("org", "alice", ym, List.of(), fetchedAt.plusSeconds(60)));
+        MonthlyUsageReport emptyResult = repository.save(report("org", "alice", ym, List.of(), fetchedAt.plusSeconds(60)));
 
-        assertThat(repository.findByOrgAndUserAndMonth("org", "alice", ym).isEmpty()).isTrue();
+        assertThat(emptyResult.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(countRows("user_fetch_manifest", "org", "alice", ym)).isZero();
+        assertThat(countRows("user_usage_items", "org", "alice", ym)).isZero();
         for (MonthlyUsageReport neighbor : neighbors) {
             MonthlyUsageReport loaded = repository.findByOrgAndUserAndMonth(
                     neighbor.getOrg(), neighbor.getLogin(), neighbor.getYearMonth());
@@ -906,6 +939,20 @@ class DatabaseUsageRepositoryTest {
 
         assertThat(actual).isSameAs(expected);
         verify(apiRepository).findCopilotBillingInfo("org");
+    }
+
+    private static int countRows(String table, String org, String login, YearMonth yearMonth) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM " + table + " WHERE org = ? AND login = ? AND year_month = ?";
+        try (Connection conn = pgDataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, org);
+            ps.setString(2, login);
+            ps.setString(3, yearMonth.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
     }
 
     private static MonthlyUsageReport report(String org,

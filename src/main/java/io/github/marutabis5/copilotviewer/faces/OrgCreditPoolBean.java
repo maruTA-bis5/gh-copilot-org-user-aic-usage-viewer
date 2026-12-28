@@ -108,6 +108,18 @@ public class OrgCreditPoolBean implements Serializable {
         return creditPool.getDataSource() == UsageDataSource.DATABASE ? "Database" : "GitHub API";
     }
 
+    /** Formatted fetch time for the usage trend chart (UTC). */
+    public String getChartFetchedAtDisplay() {
+        if (dailyUsageReport == null) return "";
+        return UTC_FORMATTER.format(dailyUsageReport.getFetchedAt());
+    }
+
+    /** Human-readable data source label for the usage trend chart. */
+    public String getChartDataSourceDisplay() {
+        if (dailyUsageReport == null) return "";
+        return dailyUsageReport.getDataSource() == UsageDataSource.DATABASE ? "Database" : "GitHub API";
+    }
+
     /**
      * {@code true} only when a past-month page is currently displayed and either
      * the overview or daily chart is served from the database cache, or the most

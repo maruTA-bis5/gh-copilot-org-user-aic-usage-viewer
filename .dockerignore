@@ -1,7 +1,7 @@
 target/
-.gitignore
 .env
 .env.*
+!.env.example
 .mvn/
 .project
 .classpath
@@ -9,7 +9,3 @@ target/
 .idea/
 .vscode/
 *.iml
-compose.yml
-Dockerfile
-README.md
-.env.example

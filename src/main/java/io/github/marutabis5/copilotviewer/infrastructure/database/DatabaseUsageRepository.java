@@ -94,6 +94,11 @@ public class DatabaseUsageRepository implements UsageRepository {
             VALUES (?, ?, ?, ?)
             """;
 
+    private static final String DELETE_USER_MANIFEST_SQL = """
+            DELETE FROM user_fetch_manifest
+            WHERE org = ? AND login = ? AND year_month = ?
+            """;
+
     private static final String SELECT_ORG_POOL_SQL = """
             SELECT total_gross_quantity,
                    total_discount_quantity,
@@ -263,9 +268,13 @@ public class DatabaseUsageRepository implements UsageRepository {
     /**
      * Replaces any cached line items and manifest entry for the report's
      * {@code (org, login, yearMonth)} in a single transaction, skipping snapshots
-     * strictly older than the stored {@code fetched_at}.
+     * strictly older than the stored {@code fetched_at}. Empty reports
+     * ({@link MonthlyUsageReport#isEmpty()}) are never persisted; when a newer or
+     * equal-timestamp empty report arrives for a previously cached key, its cached
+     * items and manifest row are deleted atomically.
      *
-     * @return the winning snapshot: {@code report} if written, or the stored newer
+     * @return the winning snapshot: {@code report} if written (or skipped as an
+     *         uncached empty report), or the stored newer
      *         {@link UsageDataSource#DATABASE} snapshot if {@code report} was stale
      */
     public MonthlyUsageReport save(MonthlyUsageReport report) {
@@ -280,18 +289,56 @@ public class DatabaseUsageRepository implements UsageRepository {
         return runInTransactionWithUniqueRetry(
                 "Failed to save monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
                 conn -> {
-                    // Lock/upsert manifest row first so concurrent saves for the same key serialize
-                    // and strictly older snapshots never overwrite newer cached data.
-                    boolean applied = upsertUserManifestIfNotOlder(
-                            conn, orgKey, loginKey, ymKey, incomingFetchedAt, fetchedAtUtc);
-                    if (!applied) {
-                        LOG.debugf("Skipping stale monthly usage report for %s/%s %s (fetchedAt=%s)",
-                                orgKey, loginKey, ymKey, incomingFetchedAt);
-                        return loadUserReport(conn, report.getOrg(), report.getLogin(),
-                                report.getYearMonth(), orgKey, loginKey, ymKey)
-                                .orElseThrow(() -> new IllegalStateException(
-                                        "Locked manifest row disappeared for %s/%s %s"
-                                                .formatted(orgKey, loginKey, ymKey)));
+                    // Lock manifest row first so concurrent saves for the same key serialize
+                    // and strictly older snapshots never overwrite or delete newer cached data.
+                    Optional<Instant> storedFetchedAt = lockUserManifestFetchedAt(conn, orgKey, loginKey, ymKey);
+                    if (storedFetchedAt.isPresent()) {
+                        if (incomingFetchedAt.isBefore(storedFetchedAt.get())) {
+                            LOG.debugf("Skipping stale monthly usage report for %s/%s %s (fetchedAt=%s)",
+                                    orgKey, loginKey, ymKey, incomingFetchedAt);
+                            return loadUserReport(conn, report.getOrg(), report.getLogin(),
+                                    report.getYearMonth(), orgKey, loginKey, ymKey)
+                                    .orElseThrow(() -> new IllegalStateException(
+                                            "Locked manifest row disappeared for %s/%s %s"
+                                                    .formatted(orgKey, loginKey, ymKey)));
+                        }
+                        if (report.isEmpty()) {
+                            LOG.debugf("Removing cached monthly usage report for %s/%s %s after newer empty refresh",
+                                    orgKey, loginKey, ymKey);
+                            try (PreparedStatement deleteItemsPs = conn.prepareStatement(DELETE_USER_ITEMS_SQL)) {
+                                deleteItemsPs.setString(1, orgKey);
+                                deleteItemsPs.setString(2, loginKey);
+                                deleteItemsPs.setString(3, ymKey);
+                                deleteItemsPs.executeUpdate();
+                            }
+                            try (PreparedStatement deleteManifestPs = conn.prepareStatement(DELETE_USER_MANIFEST_SQL)) {
+                                deleteManifestPs.setString(1, orgKey);
+                                deleteManifestPs.setString(2, loginKey);
+                                deleteManifestPs.setString(3, ymKey);
+                                deleteManifestPs.executeUpdate();
+                            }
+                            return report;
+                        }
+                        try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_USER_MANIFEST_SQL)) {
+                            updatePs.setObject(1, fetchedAtUtc);
+                            updatePs.setString(2, orgKey);
+                            updatePs.setString(3, loginKey);
+                            updatePs.setString(4, ymKey);
+                            updatePs.executeUpdate();
+                        }
+                    } else {
+                        if (report.isEmpty()) {
+                            LOG.debugf("Skipping cache write for empty monthly usage report for %s/%s %s",
+                                    orgKey, loginKey, ymKey);
+                            return report;
+                        }
+                        try (PreparedStatement insertPs = conn.prepareStatement(INSERT_USER_MANIFEST_SQL)) {
+                            insertPs.setString(1, orgKey);
+                            insertPs.setString(2, loginKey);
+                            insertPs.setString(3, ymKey);
+                            insertPs.setObject(4, fetchedAtUtc);
+                            insertPs.executeUpdate();
+                        }
                     }
 
                     try (PreparedStatement deletePs = conn.prepareStatement(DELETE_USER_ITEMS_SQL)) {
@@ -301,31 +348,29 @@ public class DatabaseUsageRepository implements UsageRepository {
                         deletePs.executeUpdate();
                     }
 
-                    if (!report.getDailyUsages().isEmpty()) {
-                        try (PreparedStatement insertPs = conn.prepareStatement(INSERT_USER_ITEM_SQL)) {
-                            int count = 0;
-                            for (DailyUsage day : report.getDailyUsages()) {
-                                Date sqlDate = Date.valueOf(day.getDate());
-                                for (UsageItem item : day.getItems()) {
-                                    insertPs.setString(1, orgKey);
-                                    insertPs.setString(2, loginKey);
-                                    insertPs.setString(3, ymKey);
-                                    insertPs.setDate(4, sqlDate);
-                                    insertPs.setString(5, nullToEmpty(item.getProduct()));
-                                    insertPs.setString(6, nullToEmpty(item.getSku()));
-                                    insertPs.setString(7, nullToEmpty(item.getModel()));
-                                    insertPs.setString(8, nullToEmpty(item.getUnitType()));
-                                    insertPs.setDouble(9, item.getGrossQuantity());
-                                    insertPs.setDouble(10, item.getDiscountQuantity());
-                                    insertPs.setDouble(11, item.getNetQuantity());
-                                    insertPs.setDouble(12, item.getNetAmount());
-                                    insertPs.addBatch();
-                                    count++;
-                                }
+                    try (PreparedStatement insertPs = conn.prepareStatement(INSERT_USER_ITEM_SQL)) {
+                        int count = 0;
+                        for (DailyUsage day : report.getDailyUsages()) {
+                            Date sqlDate = Date.valueOf(day.getDate());
+                            for (UsageItem item : day.getItems()) {
+                                insertPs.setString(1, orgKey);
+                                insertPs.setString(2, loginKey);
+                                insertPs.setString(3, ymKey);
+                                insertPs.setDate(4, sqlDate);
+                                insertPs.setString(5, nullToEmpty(item.getProduct()));
+                                insertPs.setString(6, nullToEmpty(item.getSku()));
+                                insertPs.setString(7, nullToEmpty(item.getModel()));
+                                insertPs.setString(8, nullToEmpty(item.getUnitType()));
+                                insertPs.setDouble(9, item.getGrossQuantity());
+                                insertPs.setDouble(10, item.getDiscountQuantity());
+                                insertPs.setDouble(11, item.getNetQuantity());
+                                insertPs.setDouble(12, item.getNetAmount());
+                                insertPs.addBatch();
+                                count++;
                             }
-                            if (count > 0) {
-                                insertPs.executeBatch();
-                            }
+                        }
+                        if (count > 0) {
+                            insertPs.executeBatch();
                         }
                     }
                     return report;
@@ -509,36 +554,6 @@ public class DatabaseUsageRepository implements UsageRepository {
             }
         }
         throw new IllegalStateException(errorMessage);
-    }
-
-    private boolean upsertUserManifestIfNotOlder(Connection conn,
-                                                 String orgKey,
-                                                 String loginKey,
-                                                 String ymKey,
-                                                 Instant incomingFetchedAt,
-                                                 OffsetDateTime fetchedAtUtc) throws SQLException {
-        Optional<Instant> storedFetchedAt = lockUserManifestFetchedAt(conn, orgKey, loginKey, ymKey);
-        if (storedFetchedAt.isPresent()) {
-            if (incomingFetchedAt.isBefore(storedFetchedAt.get())) {
-                return false;
-            }
-            try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_USER_MANIFEST_SQL)) {
-                updatePs.setObject(1, fetchedAtUtc);
-                updatePs.setString(2, orgKey);
-                updatePs.setString(3, loginKey);
-                updatePs.setString(4, ymKey);
-                updatePs.executeUpdate();
-            }
-            return true;
-        }
-        try (PreparedStatement insertPs = conn.prepareStatement(INSERT_USER_MANIFEST_SQL)) {
-            insertPs.setString(1, orgKey);
-            insertPs.setString(2, loginKey);
-            insertPs.setString(3, ymKey);
-            insertPs.setObject(4, fetchedAtUtc);
-            insertPs.executeUpdate();
-        }
-        return true;
     }
 
     private Optional<Instant> lockUserManifestFetchedAt(Connection conn,
