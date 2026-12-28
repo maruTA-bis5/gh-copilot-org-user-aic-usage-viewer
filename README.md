@@ -8,6 +8,7 @@ Per-user GitHub Copilot AI-credit usage viewer for a single GitHub Organization.
 |------|---------|
 | Java | 21 (tested with Eclipse Temurin 21) |
 | Maven | 3.9+ |
+| PostgreSQL | 12+ (for caching past months' usage) |
 
 > **Note:** The build requires Java 21. Make sure `JAVA_HOME` points to a JDK 21 installation.
 > ```sh
@@ -17,7 +18,7 @@ Per-user GitHub Copilot AI-credit usage viewer for a single GitHub Organization.
 
 ## Configuration
 
-The application reads the following values via **MicroProfile Config** (environment variables take precedence over the properties file):
+The application reads GitHub settings via **MicroProfile Config** (environment variables take precedence over the properties file):
 
 | Property | Environment variable | Description |
 |----------|---------------------|-------------|
@@ -25,6 +26,27 @@ The application reads the following values via **MicroProfile Config** (environm
 | `github.org` | `GITHUB_ORG` | Target GitHub Organization login (e.g. `my-org`) |
 
 Edit `src/main/resources/META-INF/microprofile-config.properties` to supply defaults, or export the environment variables before running.
+
+### PostgreSQL DataSource
+
+WildFly 42 is provisioned with `wildfly-datasources-galleon-pack` (`datasources-web-server` and `postgresql-datasource` layers) and exposes the DataSource at JNDI name `java:jboss/datasources/PostgreSQLDS` (bundled driver: `org.postgresql.jdbc` `42.7.13`). Flyway migrations under `src/main/resources/db/migration/` run automatically on application startup against this DataSource.
+
+| Environment variable | System property | Default | Description |
+|----------------------|-----------------|---------|-------------|
+| `POSTGRESQL_URL` | `org.wildfly.datasources.postgresql.connection-url` | `jdbc:postgresql://<host>:<port>/<database>` | Full JDBC URL (overrides host/port/database below) |
+| `POSTGRESQL_HOST` | `org.wildfly.datasources.postgresql.host` | `localhost` | PostgreSQL server host (also checks `POSTGRESQL_SERVICE_HOST`, `OPENSHIFT_POSTGRESQL_DB_HOST`) |
+| `POSTGRESQL_PORT` | `org.wildfly.datasources.postgresql.port` | `5432` | PostgreSQL server port (also checks `POSTGRESQL_SERVICE_PORT`, `OPENSHIFT_POSTGRESQL_DB_PORT`) |
+| `POSTGRESQL_DATABASE` | `org.wildfly.datasources.postgresql.database` | _(required unless `POSTGRESQL_URL` is set)_ | PostgreSQL database name (also checks `OPENSHIFT_POSTGRESQL_DB_NAME`) |
+| `POSTGRESQL_USER` | `org.wildfly.datasources.postgresql.user-name` | _(required)_ | Database username (also checks `OPENSHIFT_POSTGRESQL_DB_USERNAME`) |
+| `POSTGRESQL_PASSWORD` | `org.wildfly.datasources.postgresql.password` | _(required)_ | Database password (also checks `OPENSHIFT_POSTGRESQL_DB_PASSWORD`) |
+| `POSTGRESQL_JNDI` | `org.wildfly.datasources.postgresql.jndi-name` | `java:jboss/datasources/PostgreSQLDS` | Override JNDI name (note: app expects `java:jboss/datasources/PostgreSQLDS`) |
+| `POSTGRESQL_DATASOURCE` | `org.wildfly.datasources.postgresql.datasource` | `PostgreSQLDS` | DataSource suffix used in the default JNDI name (also checks `OPENSHIFT_POSTGRESQL_DATASOURCE`) |
+| `POSTGRESQL_ENABLED` | `org.wildfly.datasources.postgresql.enabled` | `true` | Enable/disable the provisioned DataSource |
+| `POSTGRESQL_JTA` | `org.wildfly.datasources.postgresql.jta` | `true` | Enable JTA enlistment |
+| `POSTGRESQL_TX_ISOLATION` | `org.wildfly.datasources.postgresql.transaction-isolation` | `TRANSACTION_READ_COMMITTED` | JDBC transaction isolation level |
+| `POSTGRESQL_MIN_POOL_SIZE` | `org.wildfly.datasources.postgresql.min-pool-size` | `0` | Minimum connection pool size |
+| `POSTGRESQL_MAX_POOL_SIZE` | `org.wildfly.datasources.postgresql.max-pool-size` | `20` | Maximum connection pool size |
+| `POSTGRESQL_IDLE_TIMEOUT_MINUTES` | `org.wildfly.datasources.postgresql.idle-timeout-minutes` | `30` | Pool idle connection timeout (minutes) |
 
 ## Build
 
@@ -34,6 +56,9 @@ mvn test
 
 # Package the WildFly Bootable JAR (skips tests)
 mvn package -Dmaven.test.skip=true
+
+# Run tests and build the Bootable JAR
+mvn verify
 ```
 
 The Bootable JAR is produced at `target/gh-copilot-org-user-aic-usage-viewer-bootable.jar`.
@@ -43,6 +68,11 @@ The Bootable JAR is produced at `target/gh-copilot-org-user-aic-usage-viewer-boo
 ```sh
 export GITHUB_PAT=ghp_your_token_here
 export GITHUB_ORG=your-org-name
+export POSTGRESQL_HOST=localhost
+export POSTGRESQL_PORT=5432
+export POSTGRESQL_DATABASE=copilot_usage
+export POSTGRESQL_USER=copilot
+export POSTGRESQL_PASSWORD=secret
 
 java -jar target/gh-copilot-org-user-aic-usage-viewer-bootable.jar
 ```
@@ -57,29 +87,40 @@ The application starts on **http://localhost:8080**. Open it in a browser and:
 
 ```
 domain/
-  model/          – UsageItem, DailyUsage, MonthlyUsageReport (plain Java)
+  model/          – UsageItem, DailyUsage, MonthlyUsageReport, OrgCreditPoolOverview,
+                    CopilotBillingInfo, UsageDataSource
   repository/     – UsageRepository interface
 
 infrastructure/
   github/         – GitHubBillingClient (MicroProfile REST Client)
                     GitHubApiUsageRepository (live API, fixed-delay retry)
-  sqlite/         – SqliteUsageRepository (stub; ready for future implementation)
+  database/       – DatabaseMigrationRunner (Flyway startup observer)
+                    DatabaseUsageRepository (PostgreSQL read-through cache for past months)
+
+resources/
+  db/migration/   – Flyway SQL migrations (user_usage_items, user_fetch_manifest, org_pool_usage)
 
 service/
-  CopilotUsageService  – input validation, repository selection, INFO/ERROR logging
+  CopilotUsageService  – input validation, repository selection, force-refresh, INFO/ERROR logging
   GitHubApiException   – carries HTTP status + safe summary (no token exposure)
   ValidationException  – invalid login / year-month
 
 faces/
-  UsageBean            – JSF @ViewScoped backing bean
+  UsageBean            – JSF @ViewScoped backing bean for per-user usage search
+  OrgCreditPoolBean    – JSF @ViewScoped backing bean for org credit pool overview
 
 webapp/
-  index.xhtml          – PrimeFaces search form + result table
+  index.xhtml          – PrimeFaces search form + result table + source/re-fetch footer
+  org-credit-pool.xhtml – PrimeFaces org credit pool overview + source/re-fetch footer
 ```
 
 ### Key design decisions
 
-* **`UsageRepository` interface** – swappable between `GitHubApiUsageRepository` (MVP) and a future `SqliteUsageRepository` without touching the service layer.
+* **`UsageRepository` interface** – routes the current UTC month to `GitHubApiUsageRepository` (live, never persisted) and past months to `DatabaseUsageRepository` (PostgreSQL read-through cache).
+* **Empty-month manifest caching** – `user_fetch_manifest` tracks fetched `(org, login, year_month)` keys (normalized case-insensitively) so empty past months are served from PostgreSQL instead of re-querying the API.
+* **Org pool cache scope** – `org_pool_usage` caches monthly usage totals and the additional-budget snapshot (`additional_budget_credits`, `prevent_further_usage`). Live seat-derived `totalPoolCapacity` and `CopilotBillingInfo` are never persisted.
+* **Manual re-fetch from UI** – both pages display the data provenance (`Source: Database` or `Source: GitHub API`) alongside the fetch timestamp. A **Re-fetch from API** button appears only when displaying a past-month result loaded from the database cache (including cached empty past months on `index.xhtml`). Clicking it performs an AJAX postback without redirecting, fetches fresh data from the GitHub API, overwrites the cached row(s), and updates the displayed source to `GitHub API`.
+* **Automatic schema migrations** – Flyway (`flyway-core` + `flyway-database-postgresql`) migrates the PostgreSQL schema at CDI `ApplicationScoped` startup via `DatabaseMigrationRunner`.
 * **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month to produce a daily breakdown.
 * **Fixed-delay retry** – up to 2 retries with a fixed 1-second delay on HTTP 429 / 5xx; non-retryable errors (4xx except 429) are surfaced immediately.
 * **Token never exposed** – the PAT is injected server-side only; it is masked in logs and never sent to the browser.

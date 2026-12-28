@@ -4,6 +4,7 @@ import io.github.marutabis5.copilotviewer.domain.model.CopilotBillingInfo;
 import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.repository.UsageRepository;
+import io.github.marutabis5.copilotviewer.infrastructure.database.DatabaseUsageRepository;
 import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -21,12 +22,11 @@ import java.util.Optional;
  * Application service that orchestrates input validation, repository selection,
  * and structured logging for Copilot AI credit usage look-ups.
  *
- * <h2>Repository selection (future extension)</h2>
+ * <h2>Repository selection</h2>
  * <ul>
- *   <li>Current month (UTC) → {@link GitHubApiUsageRepository} (real-time)</li>
- *   <li>Past month → {@link GitHubApiUsageRepository} for MVP;
- *       will be replaced by {@code SqliteUsageRepository} (read-through cache)
- *       in a future sprint</li>
+ *   <li>Current month (UTC) → {@link GitHubApiUsageRepository} (real-time; never persisted)</li>
+ *   <li>Past month → {@link DatabaseUsageRepository} (PostgreSQL read-through cache),
+ *       or {@link GitHubApiUsageRepository} followed by cache overwrite when force-refreshing</li>
  * </ul>
  */
 @ApplicationScoped
@@ -39,6 +39,9 @@ public class CopilotUsageService {
 
     @Inject
     GitHubApiUsageRepository apiRepository;
+
+    @Inject
+    DatabaseUsageRepository databaseRepository;
 
     @Inject
     @ConfigProperty(name = "github.org")
@@ -55,19 +58,44 @@ public class CopilotUsageService {
      * @throws GitHubApiException   if the upstream API call fails after all retries
      */
     public MonthlyUsageReport findUsage(String loginRaw, String yearMonthRaw) {
+        return findUsage(loginRaw, yearMonthRaw, false);
+    }
+
+    /**
+     * Validates inputs, selects the appropriate repository, fetches usage,
+     * and logs structured audit information.
+     *
+     * <p>When {@code forceRefresh} is {@code true} for a past month, the GitHub API
+     * is queried directly and the cached database entry is overwritten. Current-month
+     * lookups always query the GitHub API and are never persisted.</p>
+     *
+     * @param loginRaw     raw login string entered by the user (trimmed internally)
+     * @param yearMonthRaw raw year-month string in {@code YYYY-MM} format
+     * @param forceRefresh whether to bypass the cache for a past month and refresh from the API
+     * @return non-null {@link MonthlyUsageReport} (may be empty if no usage was recorded)
+     * @throws ValidationException  if any input fails validation
+     * @throws GitHubApiException   if the upstream API call fails after all retries
+     */
+    public MonthlyUsageReport findUsage(String loginRaw, String yearMonthRaw, boolean forceRefresh) {
         String login    = validateLogin(loginRaw);
         YearMonth ym    = validateYearMonth(yearMonthRaw);
         String orgValue = validateOrg(org);
+        boolean currentMonth = ym.equals(YearMonth.now(ZoneOffset.UTC));
 
-        UsageRepository repository = selectRepository(ym);
-
-        LOG.infof("Usage query started: org=%s, user=%s, yearMonth=%s",
-                orgValue, login, ym);
+        LOG.infof("Usage query started: org=%s, user=%s, yearMonth=%s, forceRefresh=%s",
+                orgValue, login, ym, forceRefresh);
         long startNs = System.nanoTime();
 
-        MonthlyUsageReport report = repository.findByOrgAndUserAndMonth(orgValue, login, ym);
+        MonthlyUsageReport report;
+        if (!currentMonth && forceRefresh) {
+            report = apiRepository.findByOrgAndUserAndMonth(orgValue, login, ym);
+            databaseRepository.save(report);
+        } else {
+            UsageRepository repository = selectRepository(ym);
+            report = repository.findByOrgAndUserAndMonth(orgValue, login, ym);
+        }
 
-        if (ym.equals(YearMonth.now(ZoneOffset.UTC))) {
+        if (currentMonth) {
             Optional<BigDecimal> includedCredits = apiRepository.findCopilotBillingInfo(orgValue)
                     .map(billingInfo -> {
                         validatePlanType(billingInfo, ym);
@@ -88,13 +116,15 @@ public class CopilotUsageService {
                     report.getUserBudgetConsumedCredits(),
                     report.isUniversalBudget(),
                     report.isUserBudgetLookupUnavailable(),
-                    report.isPreventFurtherUserBudgetUsage());
+                    report.isPreventFurtherUserBudgetUsage(),
+                    report.getDataSource());
         }
 
         long elapsedMs = (System.nanoTime() - startNs) / 1_000_000;
-        LOG.infof("Usage query completed: org=%s, user=%s, yearMonth=%s, "
+        LOG.infof("Usage query completed: org=%s, user=%s, yearMonth=%s, source=%s, "
                         + "activeDays=%d, totalGrossQuantity=%.4f, elapsedMs=%d",
                 orgValue, login, ym,
+                report.getDataSource(),
                 report.getDailyUsages().size(),
                 report.getTotalGrossQuantity(),
                 elapsedMs);
@@ -112,22 +142,49 @@ public class CopilotUsageService {
      * @throws GitHubApiException   if any upstream API call fails after all retries
      */
     public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth) {
+        return getOrgCreditPoolOverview(yearMonth, false);
+    }
+
+    /**
+     * Fetches organization-wide AI credit usage, budget settings, and billing information,
+     * then computes pool capacity only for the current UTC month.
+     *
+     * <p>When {@code forceRefresh} is {@code true} for a past month, usage and budget
+     * data are fetched directly from the GitHub API and the cached database entry is
+     * overwritten. Current-month lookups always query the GitHub API and are never persisted.</p>
+     *
+     * @param yearMonth    target year-month
+     * @param forceRefresh whether to bypass the cache for a past month and refresh from the API
+     * @return non-null {@link OrgCreditPoolOverview}
+     * @throws ValidationException  if the yearMonth input fails validation
+     * @throws GitHubApiException   if any upstream API call fails after all retries
+     */
+    public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth, boolean forceRefresh) {
         YearMonth ym    = validateYearMonth(yearMonth);
         String orgValue = validateOrg(org);
+        boolean currentMonth = ym.equals(YearMonth.now(ZoneOffset.UTC));
 
-        LOG.infof("Org credit pool query started: org=%s, yearMonth=%s", orgValue, ym);
+        LOG.infof("Org credit pool query started: org=%s, yearMonth=%s, forceRefresh=%s",
+                orgValue, ym, forceRefresh);
         long startNs = System.nanoTime();
 
         CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
         BigDecimal poolCapacity = null;
-        if (ym.equals(YearMonth.now(ZoneOffset.UTC))) {
+        if (currentMonth) {
             poolCapacity = apiRepository.findCopilotSeatAssignmentDates(orgValue).stream()
                     .map(date -> PoolCapacityCalculator.calculateSeatCredits(
                             billingInfo.getPlanType(), date, ym))
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
         }
 
-        OrgCreditPoolOverview rawOverview = apiRepository.findOrgCreditPoolUsage(orgValue, ym);
+        OrgCreditPoolOverview rawOverview;
+        if (!currentMonth && forceRefresh) {
+            rawOverview = apiRepository.findOrgCreditPoolUsage(orgValue, ym);
+            databaseRepository.save(rawOverview);
+        } else {
+            UsageRepository repository = selectRepository(ym);
+            rawOverview = repository.findOrgCreditPoolUsage(orgValue, ym);
+        }
 
         OrgCreditPoolOverview overview = new OrgCreditPoolOverview(
                 rawOverview.getOrg(),
@@ -139,13 +196,15 @@ public class CopilotUsageService {
                 poolCapacity,
                 rawOverview.getAdditionalBudgetCredits(),
                 rawOverview.isPreventFurtherUsage(),
-                rawOverview.getFetchedAt());
+                rawOverview.getFetchedAt(),
+                rawOverview.getDataSource());
 
         long elapsedMs = (System.nanoTime() - startNs) / 1_000_000;
         boolean capacityAvailable = overview.isPoolCapacityAvailable();
-        LOG.infof("Org credit pool query completed: org=%s, yearMonth=%s, "
+        LOG.infof("Org credit pool query completed: org=%s, yearMonth=%s, source=%s, "
                         + "poolCapacity=%s, remaining=%s, usageRate=%s, elapsedMs=%d",
                 orgValue, ym,
+                overview.getDataSource(),
                 capacityAvailable ? overview.getTotalPoolCapacity() : "unavailable",
                 capacityAvailable ? overview.getRemainingPool() : "unavailable",
                 capacityAvailable ? overview.getUsageRatePercent() + "%" : "unavailable",
@@ -235,13 +294,13 @@ public class CopilotUsageService {
     /**
      * Returns the {@link UsageRepository} appropriate for the requested month.
      *
-     * <p>In the MVP, the GitHub API repository is always used. When the
-     * SQLite read-through cache is implemented, past months will be routed to
-     * {@code SqliteUsageRepository} instead.</p>
+     * <p>Past months use {@link DatabaseUsageRepository} (PostgreSQL read-through cache);
+     * the current UTC month always uses {@link GitHubApiUsageRepository}.</p>
      */
     private UsageRepository selectRepository(YearMonth yearMonth) {
-        // MVP: always use the real-time GitHub API.
-        // Future: if (!yearMonth.equals(YearMonth.now(ZoneOffset.UTC))) return sqliteRepository;
+        if (!yearMonth.equals(YearMonth.now(ZoneOffset.UTC))) {
+            return databaseRepository;
+        }
         return apiRepository;
     }
 }

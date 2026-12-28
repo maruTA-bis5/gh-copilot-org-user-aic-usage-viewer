@@ -104,4 +104,27 @@ class MonthlyUsageReportTest {
         assertThat(unavailable.isUserBudgetLookupUnavailable()).isTrue();
         assertThat(unavailable.isUserBudgetSet()).isFalse();
     }
+
+    @Test
+    void dataSourceDefaultsToApiAndParticipatesInEquality() {
+        YearMonth month = YearMonth.of(2026, 11);
+        MonthlyUsageReport apiReport = new MonthlyUsageReport(
+                "org", "alice", month, List.of(), Instant.EPOCH);
+        MonthlyUsageReport dbReport = new MonthlyUsageReport(
+                "org", "alice", month, List.of(), Instant.EPOCH,
+                null, false, null, null, false, false, false, UsageDataSource.DATABASE);
+
+        assertThat(apiReport.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(dbReport.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(dbReport).isNotEqualTo(apiReport);
+        assertThat(dbReport.toString()).contains("dataSource=DATABASE");
+    }
+
+    @Test
+    void nullDataSourceIsRejected() {
+        assertThatThrownBy(() -> new MonthlyUsageReport(
+                "org", "alice", YearMonth.of(2026, 11), List.of(), Instant.EPOCH,
+                null, false, null, null, false, false, false, null))
+                .isInstanceOf(NullPointerException.class);
+    }
 }

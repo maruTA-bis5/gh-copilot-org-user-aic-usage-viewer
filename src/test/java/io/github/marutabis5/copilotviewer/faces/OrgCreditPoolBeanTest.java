@@ -1,6 +1,7 @@
 package io.github.marutabis5.copilotviewer.faces;
 
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
 import org.junit.jupiter.api.Test;
 
@@ -10,6 +11,8 @@ import java.time.YearMonth;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class OrgCreditPoolBeanTest {
@@ -88,13 +91,87 @@ class OrgCreditPoolBeanTest {
         assertThat(bean.isNoData()).isFalse();
     }
 
+    @Test
+    void dataSourceDisplayAndCanRefetchReflectProvenanceAndMonth() {
+        YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolOverview(pastMonth))
+                .thenReturn(overview(pastMonth, null, null, false, UsageDataSource.DATABASE));
+
+        OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
+        assertThat(bean.getDataSourceDisplay()).isEmpty();
+        assertThat(bean.isCanRefetch()).isFalse();
+
+        bean.usageService = usageService;
+        bean.setYearMonth(pastMonth);
+        bean.restoreFromParams();
+
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("Database");
+        assertThat(bean.isCanRefetch()).isTrue();
+
+        when(usageService.getOrgCreditPoolOverview(CURRENT_MONTH))
+                .thenReturn(overview(CURRENT_MONTH, BigDecimal.TEN, null, false, UsageDataSource.API));
+        bean.setYearMonth(CURRENT_MONTH);
+        bean.restoreFromParams();
+
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("GitHub API");
+        assertThat(bean.isCanRefetch()).isFalse();
+    }
+
+    @Test
+    void forceRefreshUsesLoadedOverviewMonthAndSwitchesSourceToApi() {
+        YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
+        OrgCreditPoolOverview dbOverview = overview(pastMonth, null, null, false, UsageDataSource.DATABASE);
+        OrgCreditPoolOverview refreshed = overview(pastMonth, null, BigDecimal.TEN, true, UsageDataSource.API);
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolOverview(pastMonth)).thenReturn(dbOverview);
+        when(usageService.getOrgCreditPoolOverview(pastMonth, true)).thenReturn(refreshed);
+
+        OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
+        bean.usageService = usageService;
+        bean.setYearMonth(pastMonth);
+        bean.restoreFromParams();
+        // Simulate user editing the month picker without submitting
+        bean.setYearMonth(pastMonth.minusMonths(2));
+        bean.forceRefresh();
+
+        assertThat(bean.getCreditPool()).isSameAs(refreshed);
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("GitHub API");
+        assertThat(bean.isCanRefetch()).isFalse();
+        verify(usageService).getOrgCreditPoolOverview(pastMonth, true);
+    }
+
+    @Test
+    void forceRefreshIsNoOpWhenNotRefetchable() {
+        YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolOverview(pastMonth))
+                .thenReturn(overview(pastMonth, null, null, false, UsageDataSource.API));
+
+        OrgCreditPoolBean bean = beanWithFixedCurrentMonth();
+        bean.usageService = usageService;
+        bean.setYearMonth(pastMonth);
+        bean.restoreFromParams();
+        bean.forceRefresh();
+
+        verify(usageService).getOrgCreditPoolOverview(pastMonth);
+        verifyNoMoreInteractions(usageService);
+    }
+
     private static OrgCreditPoolOverview overview(YearMonth yearMonth, BigDecimal capacity) {
-        return overview(yearMonth, capacity, null, false);
+        return overview(yearMonth, capacity, null, false, UsageDataSource.API);
     }
 
     private static OrgCreditPoolOverview overview(YearMonth yearMonth, BigDecimal capacity,
                                                   BigDecimal additionalBudget,
                                                   boolean preventFurtherUsage) {
+        return overview(yearMonth, capacity, additionalBudget, preventFurtherUsage, UsageDataSource.API);
+    }
+
+    private static OrgCreditPoolOverview overview(YearMonth yearMonth, BigDecimal capacity,
+                                                  BigDecimal additionalBudget,
+                                                  boolean preventFurtherUsage,
+                                                  UsageDataSource dataSource) {
         return new OrgCreditPoolOverview(
                 "test-org",
                 yearMonth,
@@ -105,7 +182,8 @@ class OrgCreditPoolBeanTest {
                 capacity,
                 additionalBudget,
                 preventFurtherUsage,
-                Instant.EPOCH);
+                Instant.EPOCH,
+                dataSource);
     }
 
     private static OrgCreditPoolBean beanWithFixedCurrentMonth() {

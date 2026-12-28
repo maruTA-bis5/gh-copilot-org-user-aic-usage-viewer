@@ -1,6 +1,7 @@
 package io.github.marutabis5.copilotviewer.faces;
 
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
 import io.github.marutabis5.copilotviewer.service.GitHubApiException;
 import io.github.marutabis5.copilotviewer.service.ValidationException;
@@ -58,12 +59,23 @@ public class OrgCreditPoolBean implements Serializable {
         if (yearMonth == null) {
             yearMonth = currentUtcMonth();
         }
-        loadOverview();
+        loadOverview(yearMonth, false);
     }
 
     /** Triggered by the Search/Refresh button — redirects to bookmarkable URL. */
     public String search() {
         return "org-credit-pool?faces-redirect=true&includeViewParams=true";
+    }
+
+    /**
+     * Re-fetches the currently displayed past-month cached overview directly from
+     * the GitHub API and overwrites the database cache without redirecting.
+     */
+    public void forceRefresh() {
+        if (!isCanRefetch()) {
+            return;
+        }
+        loadOverview(creditPool.getYearMonth(), true);
     }
 
     // =========================================================================
@@ -74,6 +86,22 @@ public class OrgCreditPoolBean implements Serializable {
     public String getFetchedAtDisplay() {
         if (creditPool == null) return "";
         return UTC_FORMATTER.format(creditPool.getFetchedAt());
+    }
+
+    /** Human-readable data source label for display in the UI. */
+    public String getDataSourceDisplay() {
+        if (creditPool == null) return "";
+        return creditPool.getDataSource() == UsageDataSource.DATABASE ? "Database" : "GitHub API";
+    }
+
+    /**
+     * {@code true} only when a past-month overview served from the database cache
+     * is currently displayed.
+     */
+    public boolean isCanRefetch() {
+        return creditPool != null
+                && creditPool.getDataSource() == UsageDataSource.DATABASE
+                && !creditPool.getYearMonth().equals(currentUtcMonth());
     }
 
     /** {@code true} when the overview was fetched successfully. */
@@ -119,12 +147,14 @@ public class OrgCreditPoolBean implements Serializable {
     // Private helpers
     // =========================================================================
 
-    private void loadOverview() {
+    private void loadOverview(YearMonth targetYearMonth, boolean forceRefresh) {
         creditPool = null;
         error = false;
 
         try {
-            creditPool = usageService.getOrgCreditPoolOverview(yearMonth);
+            creditPool = forceRefresh
+                    ? usageService.getOrgCreditPoolOverview(targetYearMonth, true)
+                    : usageService.getOrgCreditPoolOverview(targetYearMonth);
         } catch (ValidationException e) {
             error = true;
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
@@ -134,14 +164,14 @@ public class OrgCreditPoolBean implements Serializable {
         } catch (GitHubApiException e) {
             error = true;
             LOG.warnf("GitHub API error for org credit pool month=%s: HTTP %d – %s",
-                    yearMonth, e.getHttpStatus(), e.getSummary());
+                    targetYearMonth, e.getHttpStatus(), e.getSummary());
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_ERROR,
                     "GitHub API Error (HTTP %d)".formatted(e.getHttpStatus()),
                     e.getSummary()));
         } catch (Exception e) {
             error = true;
-            LOG.errorf(e, "Unexpected error fetching org credit pool for month=%s", yearMonth);
+            LOG.errorf(e, "Unexpected error fetching org credit pool for month=%s", targetYearMonth);
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_FATAL,
                     "Unexpected error",

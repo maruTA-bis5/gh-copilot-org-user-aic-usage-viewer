@@ -33,6 +33,7 @@ public final class MonthlyUsageReport implements Serializable {
     private final boolean preventFurtherUserBudgetUsage;
     private final BigDecimal remainingUserBudgetCredits;
     private final BigDecimal userBudgetUsageRatePercent;
+    private final UsageDataSource dataSource;
 
     public MonthlyUsageReport(String org,
                               String login,
@@ -117,6 +118,25 @@ public final class MonthlyUsageReport implements Serializable {
                               boolean universalBudget,
                               boolean userBudgetLookupUnavailable,
                               boolean preventFurtherUserBudgetUsage) {
+        this(org, login, yearMonth, dailyUsages, fetchedAt, includedCredits,
+                includedCreditsUnavailable, userBudgetCapacityCredits,
+                userBudgetConsumedCredits, universalBudget, userBudgetLookupUnavailable,
+                preventFurtherUserBudgetUsage, UsageDataSource.API);
+    }
+
+    public MonthlyUsageReport(String org,
+                              String login,
+                              YearMonth yearMonth,
+                              List<DailyUsage> dailyUsages,
+                              Instant fetchedAt,
+                              BigDecimal includedCredits,
+                              boolean includedCreditsUnavailable,
+                              BigDecimal userBudgetCapacityCredits,
+                              BigDecimal userBudgetConsumedCredits,
+                              boolean universalBudget,
+                              boolean userBudgetLookupUnavailable,
+                              boolean preventFurtherUserBudgetUsage,
+                              UsageDataSource dataSource) {
         if (includedCreditsUnavailable && includedCredits != null) {
             throw new IllegalArgumentException("Unavailable included credits must not have a value");
         }
@@ -133,6 +153,7 @@ public final class MonthlyUsageReport implements Serializable {
         this.universalBudget = universalBudget;
         this.userBudgetLookupUnavailable = userBudgetLookupUnavailable;
         this.preventFurtherUserBudgetUsage = preventFurtherUserBudgetUsage;
+        this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         if (userBudgetCapacityCredits == null) {
             this.remainingUserBudgetCredits = null;
             this.userBudgetUsageRatePercent = null;
@@ -154,6 +175,7 @@ public final class MonthlyUsageReport implements Serializable {
     public YearMonth getYearMonth() { return yearMonth; }
     public List<DailyUsage> getDailyUsages() { return dailyUsages; }
     public Instant getFetchedAt() { return fetchedAt; }
+    public UsageDataSource getDataSource() { return dataSource; }
 
     /** Allocated credits for the current month, or null when not calculated. */
     public BigDecimal getIncludedCredits() { return includedCredits; }
@@ -233,6 +255,7 @@ public final class MonthlyUsageReport implements Serializable {
                 && universalBudget == that.universalBudget
                 && userBudgetLookupUnavailable == that.userBudgetLookupUnavailable
                 && preventFurtherUserBudgetUsage == that.preventFurtherUserBudgetUsage
+                && dataSource == that.dataSource
                 && Objects.equals(dailyUsages, that.dailyUsages);
     }
 
@@ -240,12 +263,12 @@ public final class MonthlyUsageReport implements Serializable {
     public int hashCode() {
         return Objects.hash(org, login, yearMonth, userBudgetCapacityCredits,
                 userBudgetConsumedCredits, universalBudget, userBudgetLookupUnavailable,
-                preventFurtherUserBudgetUsage);
+                preventFurtherUserBudgetUsage, dataSource);
     }
 
     @Override
     public String toString() {
-        return "MonthlyUsageReport{org='%s', login='%s', yearMonth=%s, days=%d, totalGrossQuantity=%.4f}"
-                .formatted(org, login, yearMonth, dailyUsages.size(), getTotalGrossQuantity());
+        return "MonthlyUsageReport{org='%s', login='%s', yearMonth=%s, days=%d, totalGrossQuantity=%.4f, dataSource=%s}"
+                .formatted(org, login, yearMonth, dailyUsages.size(), getTotalGrossQuantity(), dataSource);
     }
 }

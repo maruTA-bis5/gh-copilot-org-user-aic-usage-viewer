@@ -7,7 +7,7 @@
 <f:view>
     <f:metadata>
         <f:viewParam name="yearMonth" value="#{orgCreditPoolBean.yearMonth}" converter="yearMonthConverter" />
-        <f:viewAction action="#{orgCreditPoolBean.restoreFromParams}" />
+        <f:viewAction action="#{orgCreditPoolBean.restoreFromParams}" onPostback="false" />
     </f:metadata>
 <h:head>
     <meta charset="UTF-8" />
@@ -54,7 +54,11 @@
             </h:form>
 
             <!-- Result area (AJAX-updated) -->
-            <p:outputPanel id="resultPanel">
+            <h:form id="resultForm">
+                <p:ajaxExceptionHandler type="jakarta.faces.application.ViewExpiredException"
+                                        onexception="window.location.assign(window.location.href);" />
+                <p:blockUI block="resultPanel" widgetVar="orgRefetchBlockUi" />
+                <p:outputPanel id="resultPanel">
 
                 <!-- No data -->
                 <p:panel rendered="#{orgCreditPoolBean.noData and not facesContext.validationFailed}"
@@ -168,14 +172,25 @@
                             </div>
                         </ui:fragment>
 
-                        <div class="fetch-time">
-                            Fetched at: #{orgCreditPoolBean.fetchedAtDisplay}
+                        <div class="fetch-meta">
+                            <span>Source: #{orgCreditPoolBean.dataSourceDisplay} | Fetched at: #{orgCreditPoolBean.fetchedAtDisplay}</span>
+                            <p:commandButton id="refetchButton"
+                                             value="Re-fetch from API"
+                                             icon="pi pi-refresh"
+                                             action="#{orgCreditPoolBean.forceRefresh}"
+                                             process="@this"
+                                             update=":searchForm:messages resultPanel"
+                                             onstart="PF('orgRefetchBlockUi').show();"
+                                             oncomplete="PF('orgRefetchBlockUi').hide();"
+                                             rendered="#{orgCreditPoolBean.canRefetch}"
+                                             styleClass="ui-button-outlined ui-button-sm" />
                         </div>
 
                     </p:panel>
                 </ui:fragment>
 
-            </p:outputPanel>
+                </p:outputPanel>
+            </h:form>
 
         </p:panel>
 

@@ -1,5 +1,6 @@
 package io.github.marutabis5.copilotviewer.infrastructure.github;
 
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.AiCreditUsageResponse;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.BudgetDto;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.BudgetsResponse;
@@ -182,6 +183,7 @@ class GitHubApiUsageRepositoryTest {
 
         var report = repository.findByOrgAndUserAndMonth("org", "carol", feb2025);
 
+        assertThat(report.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(report.getDailyUsages()).hasSize(1);
         assertThat(report.getDailyUsages().get(0).getDate().getDayOfMonth()).isEqualTo(14);
     }
@@ -195,6 +197,7 @@ class GitHubApiUsageRepositoryTest {
 
         var result = repository.findOrgCreditPoolUsage("org", YearMonth.of(2026, 9));
 
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(result.isPoolCapacityAvailable()).isFalse();
         assertThat(result.getTotalPoolCapacity()).isNull();
         assertThat(result.getRemainingPool()).isNull();

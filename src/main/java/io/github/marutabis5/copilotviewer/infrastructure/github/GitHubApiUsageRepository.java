@@ -4,6 +4,7 @@ import io.github.marutabis5.copilotviewer.domain.model.CopilotBillingInfo;
 import io.github.marutabis5.copilotviewer.domain.model.DailyUsage;
 import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.domain.repository.UsageRepository;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.AiCreditUsageResponse;
@@ -140,7 +141,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
         }
         return new MonthlyUsageReport(org, login, yearMonth, dailyUsages, Instant.now(),
                 null, false, userBudgetCapacityCredits, userBudgetConsumedCredits,
-                universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage);
+                universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage,
+                UsageDataSource.API);
     }
 
     @Override
@@ -187,7 +189,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
                         .map(GitHubApiUsageRepository::toAiCreditAmount)
                         .orElse(null),
                 orgBudget.map(BudgetDto::isPreventFurtherUsage).orElse(false),
-                Instant.now());
+                Instant.now(),
+                UsageDataSource.API);
     }
 
     @Override

@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.time.YearMonth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class OrgCreditPoolOverviewTest {
 
@@ -127,5 +128,29 @@ class OrgCreditPoolOverviewTest {
 
         assertThat(overview.getCreditBudgetOverage()).isEqualByComparingTo("4");
         assertThat(overview.isCreditBudgetOverageVisible()).isFalse();
+    }
+
+    @Test
+    void dataSourceDefaultsToApiAndParticipatesInEquality() {
+        OrgCreditPoolOverview apiOverview = new OrgCreditPoolOverview(
+                "org", YearMonth.of(2026, 9), BigDecimal.TEN, BigDecimal.ONE,
+                BigDecimal.TEN, BigDecimal.ZERO, null, null, false, Instant.EPOCH);
+        OrgCreditPoolOverview dbOverview = new OrgCreditPoolOverview(
+                "org", YearMonth.of(2026, 9), BigDecimal.TEN, BigDecimal.ONE,
+                BigDecimal.TEN, BigDecimal.ZERO, null, null, false, Instant.EPOCH,
+                UsageDataSource.DATABASE);
+
+        assertThat(apiOverview.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(dbOverview.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(dbOverview).isNotEqualTo(apiOverview);
+        assertThat(dbOverview.toString()).contains("dataSource=DATABASE");
+    }
+
+    @Test
+    void nullDataSourceIsRejected() {
+        assertThatThrownBy(() -> new OrgCreditPoolOverview(
+                "org", YearMonth.of(2026, 9), BigDecimal.TEN, BigDecimal.ONE,
+                BigDecimal.TEN, BigDecimal.ZERO, null, null, false, Instant.EPOCH, null))
+                .isInstanceOf(NullPointerException.class);
     }
 }
