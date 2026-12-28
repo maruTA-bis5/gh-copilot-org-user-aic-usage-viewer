@@ -1,0 +1,15 @@
+target/
+.git
+.gitignore
+.env
+.env.*
+.mvn/
+.project
+.classpath
+.settings/
+.idea/
+.vscode/
+*.iml
+compose.yml
+Dockerfile
+README.md

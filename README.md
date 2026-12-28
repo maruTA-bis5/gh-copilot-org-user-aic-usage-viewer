@@ -9,6 +9,7 @@ Per-user GitHub Copilot AI-credit usage viewer for a single GitHub Organization.
 | Java | 21 (tested with Eclipse Temurin 21) |
 | Maven | 3.9+ |
 | PostgreSQL | 12+ (for caching past months' usage) |
+| Docker / Docker Compose | Optional (for containerized startup or running PostgreSQL locally) |
 
 > **Note:** The build requires Java 21. Make sure `JAVA_HOME` points to a JDK 21 installation.
 > ```sh
@@ -73,6 +74,49 @@ export POSTGRESQL_PORT=5432
 export POSTGRESQL_DATABASE=copilot_usage
 export POSTGRESQL_USER=copilot
 export POSTGRESQL_PASSWORD=secret
+
+java -jar target/gh-copilot-org-user-aic-usage-viewer-bootable.jar
+```
+
+## Run with Docker Compose
+
+Start both PostgreSQL and the application container together:
+
+```sh
+GITHUB_PAT=ghp_your_token_here GITHUB_ORG=your-org-name docker compose up --build
+```
+
+Alternatively, create a local `.env` file (ignored by Git):
+
+```sh
+GITHUB_PAT=ghp_your_token_here
+GITHUB_ORG=your-org-name
+POSTGRESQL_DATABASE=copilot_usage
+POSTGRESQL_USER=copilot
+POSTGRESQL_PASSWORD=copilot
+# Optional overrides:
+# POSTGRESQL_PORT=5432
+# APP_PORT=8080
+```
+
+Then run:
+
+```sh
+docker compose up --build
+```
+
+To start only PostgreSQL for local `java -jar` development (bound to `127.0.0.1:5432` by default):
+
+```sh
+docker compose up -d postgres
+
+export GITHUB_PAT=ghp_your_token_here
+export GITHUB_ORG=your-org-name
+export POSTGRESQL_HOST=localhost
+export POSTGRESQL_PORT=5432
+export POSTGRESQL_DATABASE=copilot_usage
+export POSTGRESQL_USER=copilot
+export POSTGRESQL_PASSWORD=copilot
 
 java -jar target/gh-copilot-org-user-aic-usage-viewer-bootable.jar
 ```

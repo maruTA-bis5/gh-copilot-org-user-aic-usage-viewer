@@ -225,6 +225,8 @@
         <configuration>
           <generateGitPropertiesFile>true</generateGitPropertiesFile>
           <generateGitPropertiesFilename>${project.build.outputDirectory}/git.properties</generateGitPropertiesFilename>
+          <failOnNoGitDirectory>false</failOnNoGitDirectory>
+          <failOnUnableToExtractRepoInfo>false</failOnUnableToExtractRepoInfo>
 	  <includeOnlyProperties>
             <includeOnlyProperty>^git.commit.id..*$</includeOnlyProperty>
           </includeOnlyProperties>
