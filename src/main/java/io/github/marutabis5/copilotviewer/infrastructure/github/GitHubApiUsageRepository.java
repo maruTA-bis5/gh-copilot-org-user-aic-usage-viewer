@@ -73,6 +73,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
     public MonthlyUsageReport findByOrgAndUserAndMonth(String org,
                                                        String login,
                                                        YearMonth yearMonth) {
+        Instant fetchedAt = Instant.now();
         LocalDate firstDay = yearMonth.atDay(1);
         LocalDate lastDay  = yearMonth.atEndOfMonth();
 
@@ -139,7 +140,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
                     .map(BudgetDto::isPreventFurtherUsage)
                     .orElse(false);
         }
-        return new MonthlyUsageReport(org, login, yearMonth, dailyUsages, Instant.now(),
+        return new MonthlyUsageReport(org, login, yearMonth, dailyUsages, fetchedAt,
                 null, false, userBudgetCapacityCredits, userBudgetConsumedCredits,
                 universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage,
                 UsageDataSource.API);
@@ -147,6 +148,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
 
     @Override
     public OrgCreditPoolOverview findOrgCreditPoolUsage(String org, YearMonth yearMonth) {
+        Instant fetchedAt = Instant.now();
         AiCreditUsageResponse response;
         try {
             response = self.fetchMonthWithRetry(
@@ -189,7 +191,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
                         .map(GitHubApiUsageRepository::toAiCreditAmount)
                         .orElse(null),
                 orgBudget.map(BudgetDto::isPreventFurtherUsage).orElse(false),
-                Instant.now(),
+                fetchedAt,
                 UsageDataSource.API);
     }
 

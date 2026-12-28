@@ -11,7 +11,6 @@ FROM eclipse-temurin:21-jre
 
 RUN groupadd --system app \
     && useradd --system --gid app --home-dir /app --create-home app \
-    && mkdir -p /app/wildfly \
     && chown -R app:app /app
 
 WORKDIR /app
@@ -22,4 +21,4 @@ USER app
 
 EXPOSE 8080
 
-ENTRYPOINT ["java", "-jar", "/app/app.jar", "--install-dir=/app/wildfly", "-b=0.0.0.0"]
+ENTRYPOINT ["java", "-jar", "/app/app.jar", "-b=0.0.0.0"]

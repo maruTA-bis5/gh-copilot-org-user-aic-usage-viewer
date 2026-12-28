@@ -88,8 +88,7 @@ public class CopilotUsageService {
 
         MonthlyUsageReport report;
         if (!currentMonth && forceRefresh) {
-            report = apiRepository.findByOrgAndUserAndMonth(orgValue, login, ym);
-            databaseRepository.save(report);
+            report = databaseRepository.save(apiRepository.findByOrgAndUserAndMonth(orgValue, login, ym));
         } else {
             UsageRepository repository = selectRepository(ym);
             report = repository.findByOrgAndUserAndMonth(orgValue, login, ym);
@@ -106,20 +105,23 @@ public class CopilotUsageService {
                                         billingInfo.getPlanType(), date, ym))
                                 .orElse(BigDecimal.ZERO);
                     });
-            if (includedCredits.isEmpty()) {
-                LOG.warnf("Copilot billing information is unavailable; "
-                                + "seat included credits cannot be determined: org=%s, user=%s, yearMonth=%s",
-                        orgValue, login, ym);
+            // Re-check after seat/billing calls complete in case the month rolled over in flight.
+            if (ym.equals(currentUtcMonth())) {
+                if (includedCredits.isEmpty()) {
+                    LOG.warnf("Copilot billing information is unavailable; "
+                                    + "seat included credits cannot be determined: org=%s, user=%s, yearMonth=%s",
+                            orgValue, login, ym);
+                }
+                report = new MonthlyUsageReport(report.getOrg(), report.getLogin(), report.getYearMonth(),
+                        report.getDailyUsages(), report.getFetchedAt(),
+                        includedCredits.orElse(null), includedCredits.isEmpty(),
+                        report.getUserBudgetCapacityCredits(),
+                        report.getUserBudgetConsumedCredits(),
+                        report.isUniversalBudget(),
+                        report.isUserBudgetLookupUnavailable(),
+                        report.isPreventFurtherUserBudgetUsage(),
+                        report.getDataSource());
             }
-            report = new MonthlyUsageReport(report.getOrg(), report.getLogin(), report.getYearMonth(),
-                    report.getDailyUsages(), report.getFetchedAt(),
-                    includedCredits.orElse(null), includedCredits.isEmpty(),
-                    report.getUserBudgetCapacityCredits(),
-                    report.getUserBudgetConsumedCredits(),
-                    report.isUniversalBudget(),
-                    report.isUserBudgetLookupUnavailable(),
-                    report.isPreventFurtherUserBudgetUsage(),
-                    report.getDataSource());
         }
 
         long elapsedMs = (System.nanoTime() - startNs) / 1_000_000;
@@ -178,12 +180,15 @@ public class CopilotUsageService {
                     .map(date -> PoolCapacityCalculator.calculateSeatCredits(
                             billingInfo.getPlanType(), date, ym))
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
+            // Re-check after seat lookup completes in case the month rolled over in flight.
+            if (!ym.equals(currentUtcMonth())) {
+                poolCapacity = null;
+            }
         }
 
         OrgCreditPoolOverview rawOverview;
         if (!currentMonth && forceRefresh) {
-            rawOverview = apiRepository.findOrgCreditPoolUsage(orgValue, ym);
-            databaseRepository.save(rawOverview);
+            rawOverview = databaseRepository.save(apiRepository.findOrgCreditPoolUsage(orgValue, ym));
         } else {
             UsageRepository repository = selectRepository(ym);
             rawOverview = repository.findOrgCreditPoolUsage(orgValue, ym);

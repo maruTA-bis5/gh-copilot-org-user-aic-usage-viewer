@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRESQL_DATABASE:-copilot_usage}
       POSTGRES_USER: ${POSTGRESQL_USER:-copilot}
-      POSTGRES_PASSWORD: ${POSTGRESQL_PASSWORD:-copilot}
+      POSTGRES_PASSWORD: ${POSTGRESQL_PASSWORD:?POSTGRESQL_PASSWORD is required}
     ports:
       - "127.0.0.1:${POSTGRESQL_PORT:-5432}:5432"
     volumes:
@@ -22,7 +22,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${APP_PORT:-8080}:8080"
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     environment:
       GITHUB_PAT: ${GITHUB_PAT:-}
       GITHUB_ORG: ${GITHUB_ORG:-}
@@ -30,7 +30,7 @@ services:
       POSTGRESQL_PORT: 5432
       POSTGRESQL_DATABASE: ${POSTGRESQL_DATABASE:-copilot_usage}
       POSTGRESQL_USER: ${POSTGRESQL_USER:-copilot}
-      POSTGRESQL_PASSWORD: ${POSTGRESQL_PASSWORD:-copilot}
+      POSTGRESQL_PASSWORD: ${POSTGRESQL_PASSWORD:?POSTGRESQL_PASSWORD is required}
 
 volumes:
   postgres_data:

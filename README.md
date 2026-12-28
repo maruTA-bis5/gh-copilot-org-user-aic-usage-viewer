@@ -80,35 +80,29 @@ java -jar target/gh-copilot-org-user-aic-usage-viewer-bootable.jar
 
 ## Run with Docker Compose
 
-Start both PostgreSQL and the application container together:
+Copy `.env.example` to `.env` (ignored by Git) and fill in the required secrets:
 
 ```sh
-GITHUB_PAT=ghp_your_token_here GITHUB_ORG=your-org-name docker compose up --build
-```
-
-Alternatively, create a local `.env` file (ignored by Git):
-
-```sh
-GITHUB_PAT=ghp_your_token_here
-GITHUB_ORG=your-org-name
-POSTGRESQL_DATABASE=copilot_usage
-POSTGRESQL_USER=copilot
-POSTGRESQL_PASSWORD=copilot
-# Optional overrides:
-# POSTGRESQL_PORT=5432
-# APP_PORT=8080
-```
-
-Then run:
-
-```sh
+cp .env.example .env
+# Edit .env to set GITHUB_PAT, GITHUB_ORG, and POSTGRESQL_PASSWORD
 docker compose up --build
 ```
 
-To start only PostgreSQL for local `java -jar` development (bound to `127.0.0.1:5432` by default):
+Or pass the required variables inline:
 
 ```sh
-docker compose up -d postgres
+GITHUB_PAT=ghp_your_token_here \
+GITHUB_ORG=your-org-name \
+POSTGRESQL_PASSWORD=your_db_password \
+docker compose up --build
+```
+
+Both services bind to loopback (`127.0.0.1`) by default (`127.0.0.1:8080` for the web UI and `127.0.0.1:5432` for PostgreSQL). If you expose the viewer beyond localhost, place it behind an authenticating reverse proxy (for example, TLS + SSO/basic auth).
+
+To start only PostgreSQL for local `java -jar` development (`GITHUB_PAT` and `GITHUB_ORG` are not required for this command, only `POSTGRESQL_PASSWORD`):
+
+```sh
+POSTGRESQL_PASSWORD=your_db_password docker compose up -d postgres
 
 export GITHUB_PAT=ghp_your_token_here
 export GITHUB_ORG=your-org-name
@@ -116,7 +110,7 @@ export POSTGRESQL_HOST=localhost
 export POSTGRESQL_PORT=5432
 export POSTGRESQL_DATABASE=copilot_usage
 export POSTGRESQL_USER=copilot
-export POSTGRESQL_PASSWORD=copilot
+export POSTGRESQL_PASSWORD=your_db_password
 
 java -jar target/gh-copilot-org-user-aic-usage-viewer-bootable.jar
 ```
@@ -163,7 +157,8 @@ webapp/
 * **`UsageRepository` interface** – routes the current UTC month to `GitHubApiUsageRepository` (live, never persisted) and past months to `DatabaseUsageRepository` (PostgreSQL read-through cache).
 * **Empty-month manifest caching** – `user_fetch_manifest` tracks fetched `(org, login, year_month)` keys (normalized case-insensitively) so empty past months are served from PostgreSQL instead of re-querying the API.
 * **Org pool cache scope** – `org_pool_usage` caches monthly usage totals and the additional-budget snapshot (`additional_budget_credits`, `prevent_further_usage`). Live seat-derived `totalPoolCapacity` and `CopilotBillingInfo` are never persisted.
-* **Manual re-fetch from UI** – both pages display the data provenance (`Source: Database` or `Source: GitHub API`) alongside the fetch timestamp. A **Re-fetch from API** button appears only when displaying a past-month result loaded from the database cache (including cached empty past months on `index.xhtml`). Clicking it performs an AJAX postback without redirecting, fetches fresh data from the GitHub API, overwrites the cached row(s), and updates the displayed source to `GitHub API`.
+* **Manual re-fetch from UI** – both pages display the data provenance (`Source: Database` or `Source: GitHub API`) alongside the fetch timestamp. A **Re-fetch from API** button appears only when displaying a past-month result loaded from the database cache (including cached empty past months on `index.xhtml`). Clicking it performs an AJAX postback without redirecting, fetches fresh data from the GitHub API, overwrites the cached row(s) unless a newer snapshot already won in PostgreSQL, and displays the winning snapshot.
+* **Cached data serving & PAT revocation policy** – past-month cache hits intentionally serve data directly from PostgreSQL without calling the GitHub API to reduce API traffic. Because cached rows are not re-authorized against GitHub on every read, revoking or narrowing `GITHUB_PAT` does not invalidate already-cached data. Enforce access control at the viewer/network/database boundary (keep the app on `127.0.0.1` or behind an authenticating reverse proxy), and truncate/clear the cached tables (`user_usage_items`, `user_fetch_manifest`, `org_pool_usage`) when revoking visibility to previously cached data.
 * **Automatic schema migrations** – Flyway (`flyway-core` + `flyway-database-postgresql`) migrates the PostgreSQL schema at CDI `ApplicationScoped` startup via `DatabaseMigrationRunner`.
 * **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month to produce a daily breakdown.
 * **Fixed-delay retry** – up to 2 retries with a fixed 1-second delay on HTTP 429 / 5xx; non-retryable errors (4xx except 429) are surfaced immediately.

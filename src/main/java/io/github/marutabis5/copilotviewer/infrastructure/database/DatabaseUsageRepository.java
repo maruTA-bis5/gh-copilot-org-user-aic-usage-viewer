@@ -162,8 +162,7 @@ public class DatabaseUsageRepository implements UsageRepository {
         LOG.debugf("Cache miss for user usage: org=%s, user=%s, yearMonth=%s; fetching from GitHub API",
                 orgKey, loginKey, ymKey);
         MonthlyUsageReport report = apiRepository.findByOrgAndUserAndMonth(org, login, yearMonth);
-        save(report);
-        return report;
+        return save(report);
     }
 
     @Override
@@ -183,8 +182,7 @@ public class DatabaseUsageRepository implements UsageRepository {
         LOG.debugf("Cache miss for org pool usage: org=%s, yearMonth=%s; fetching from GitHub API",
                 orgKey, ymKey);
         OrgCreditPoolOverview overview = apiRepository.findOrgCreditPoolUsage(org, yearMonth);
-        save(overview);
-        return overview;
+        return save(overview);
     }
 
     @Override
@@ -194,9 +192,13 @@ public class DatabaseUsageRepository implements UsageRepository {
 
     /**
      * Replaces any cached line items and manifest entry for the report's
-     * {@code (org, login, yearMonth)} in a single transaction.
+     * {@code (org, login, yearMonth)} in a single transaction, skipping snapshots
+     * strictly older than the stored {@code fetched_at}.
+     *
+     * @return the winning snapshot: {@code report} if written, or the stored newer
+     *         {@link UsageDataSource#DATABASE} snapshot if {@code report} was stale
      */
-    public void save(MonthlyUsageReport report) {
+    public MonthlyUsageReport save(MonthlyUsageReport report) {
         Objects.requireNonNull(report, "report must not be null");
 
         String orgKey = normalizeKey(report.getOrg());
@@ -205,7 +207,7 @@ public class DatabaseUsageRepository implements UsageRepository {
         Instant incomingFetchedAt = report.getFetchedAt();
         OffsetDateTime fetchedAtUtc = incomingFetchedAt.atOffset(ZoneOffset.UTC);
 
-        runInTransactionWithUniqueRetry(
+        return runInTransactionWithUniqueRetry(
                 "Failed to save monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
                 conn -> {
                     // Lock/upsert manifest row first so concurrent saves for the same key serialize
@@ -215,7 +217,11 @@ public class DatabaseUsageRepository implements UsageRepository {
                     if (!applied) {
                         LOG.debugf("Skipping stale monthly usage report for %s/%s %s (fetchedAt=%s)",
                                 orgKey, loginKey, ymKey, incomingFetchedAt);
-                        return;
+                        return loadUserReport(conn, report.getOrg(), report.getLogin(),
+                                report.getYearMonth(), orgKey, loginKey, ymKey)
+                                .orElseThrow(() -> new IllegalStateException(
+                                        "Locked manifest row disappeared for %s/%s %s"
+                                                .formatted(orgKey, loginKey, ymKey)));
                     }
 
                     try (PreparedStatement deletePs = conn.prepareStatement(DELETE_USER_ITEMS_SQL)) {
@@ -252,15 +258,19 @@ public class DatabaseUsageRepository implements UsageRepository {
                             }
                         }
                     }
+                    return report;
                 });
     }
 
     /**
      * Upserts the monthly organization credit-pool totals and additional-budget snapshot,
-     * ignoring snapshots strictly older than the stored {@code fetched_at}.
+     * skipping snapshots strictly older than the stored {@code fetched_at}.
      * {@link OrgCreditPoolOverview#getTotalPoolCapacity()} is never persisted.
+     *
+     * @return the winning snapshot: {@code overview} if written, or the stored newer
+     *         {@link UsageDataSource#DATABASE} snapshot if {@code overview} was stale
      */
-    public void save(OrgCreditPoolOverview overview) {
+    public OrgCreditPoolOverview save(OrgCreditPoolOverview overview) {
         Objects.requireNonNull(overview, "overview must not be null");
 
         String orgKey = normalizeKey(overview.getOrg());
@@ -268,7 +278,7 @@ public class DatabaseUsageRepository implements UsageRepository {
         Instant incomingFetchedAt = overview.getFetchedAt();
         OffsetDateTime fetchedAtUtc = incomingFetchedAt.atOffset(ZoneOffset.UTC);
 
-        runInTransactionWithUniqueRetry(
+        return runInTransactionWithUniqueRetry(
                 "Failed to save org pool usage for %s %s".formatted(orgKey, ymKey),
                 conn -> {
                     Optional<Instant> storedFetchedAt = lockOrgPoolFetchedAt(conn, orgKey, ymKey);
@@ -276,7 +286,11 @@ public class DatabaseUsageRepository implements UsageRepository {
                         if (incomingFetchedAt.isBefore(storedFetchedAt.get())) {
                             LOG.debugf("Skipping stale org pool usage for %s %s (incoming=%s < stored=%s)",
                                     orgKey, ymKey, incomingFetchedAt, storedFetchedAt.get());
-                            return;
+                            return loadOrgPoolOverview(conn, overview.getOrg(), overview.getYearMonth(),
+                                    orgKey, ymKey)
+                                    .orElseThrow(() -> new IllegalStateException(
+                                            "Locked org pool row disappeared for %s %s"
+                                                    .formatted(orgKey, ymKey)));
                         }
                         try (PreparedStatement updatePs = conn.prepareStatement(UPDATE_ORG_POOL_SQL)) {
                             updatePs.setBigDecimal(1, overview.getTotalGrossQuantity());
@@ -304,24 +318,25 @@ public class DatabaseUsageRepository implements UsageRepository {
                             insertPs.executeUpdate();
                         }
                     }
+                    return overview;
                 });
     }
 
     @FunctionalInterface
-    private interface SqlTransactionAction {
-        void execute(Connection conn) throws SQLException;
+    private interface SqlTransactionAction<T> {
+        T execute(Connection conn) throws SQLException;
     }
 
-    private void runInTransactionWithUniqueRetry(String errorMessage, SqlTransactionAction action) {
+    private <T> T runInTransactionWithUniqueRetry(String errorMessage, SqlTransactionAction<T> action) {
         for (int attempt = 0; attempt < 2; attempt++) {
             try (Connection conn = dataSource.getConnection()) {
                 boolean originalAutoCommit = conn.getAutoCommit();
                 conn.setAutoCommit(false);
                 Throwable primaryError = null;
                 try {
-                    action.execute(conn);
+                    T result = action.execute(conn);
                     conn.commit();
-                    return;
+                    return result;
                 } catch (Throwable ex) {
                     primaryError = ex;
                     try {
@@ -356,6 +371,7 @@ public class DatabaseUsageRepository implements UsageRepository {
                 throw new IllegalStateException(errorMessage, ex);
             }
         }
+        throw new IllegalStateException(errorMessage);
     }
 
     private boolean upsertUserManifestIfNotOlder(Connection conn,
@@ -439,8 +455,23 @@ public class DatabaseUsageRepository implements UsageRepository {
                                                         String orgKey,
                                                         String loginKey,
                                                         String ymKey) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(SELECT_USER_REPORT_SQL)) {
+        try (Connection conn = dataSource.getConnection()) {
+            return loadUserReport(conn, org, login, yearMonth, orgKey, loginKey, ymKey);
+        } catch (SQLException ex) {
+            throw new IllegalStateException(
+                    "Failed to load monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
+                    ex);
+        }
+    }
+
+    private Optional<MonthlyUsageReport> loadUserReport(Connection conn,
+                                                        String org,
+                                                        String login,
+                                                        YearMonth yearMonth,
+                                                        String orgKey,
+                                                        String loginKey,
+                                                        String ymKey) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(SELECT_USER_REPORT_SQL)) {
             ps.setString(1, orgKey);
             ps.setString(2, loginKey);
             ps.setString(3, ymKey);
@@ -493,10 +524,6 @@ public class DatabaseUsageRepository implements UsageRepository {
                         false,
                         UsageDataSource.DATABASE));
             }
-        } catch (SQLException ex) {
-            throw new IllegalStateException(
-                    "Failed to load monthly usage report for %s/%s %s".formatted(orgKey, loginKey, ymKey),
-                    ex);
         }
     }
 
@@ -504,8 +531,21 @@ public class DatabaseUsageRepository implements UsageRepository {
                                                                 YearMonth yearMonth,
                                                                 String orgKey,
                                                                 String ymKey) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(SELECT_ORG_POOL_SQL)) {
+        try (Connection conn = dataSource.getConnection()) {
+            return loadOrgPoolOverview(conn, org, yearMonth, orgKey, ymKey);
+        } catch (SQLException ex) {
+            throw new IllegalStateException(
+                    "Failed to load org pool usage for %s %s".formatted(orgKey, ymKey),
+                    ex);
+        }
+    }
+
+    private Optional<OrgCreditPoolOverview> loadOrgPoolOverview(Connection conn,
+                                                                String org,
+                                                                YearMonth yearMonth,
+                                                                String orgKey,
+                                                                String ymKey) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(SELECT_ORG_POOL_SQL)) {
             ps.setString(1, orgKey);
             ps.setString(2, ymKey);
 
@@ -535,10 +575,6 @@ public class DatabaseUsageRepository implements UsageRepository {
                         fetchedAt,
                         UsageDataSource.DATABASE));
             }
-        } catch (SQLException ex) {
-            throw new IllegalStateException(
-                    "Failed to load org pool usage for %s %s".formatted(orgKey, ymKey),
-                    ex);
         }
     }
 

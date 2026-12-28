@@ -15,13 +15,18 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.times;
@@ -35,23 +40,24 @@ class DatabaseUsageRepositoryTest {
     @Mock
     GitHubApiUsageRepository apiRepository;
 
+    private JdbcDataSource h2DataSource;
     private DatabaseUsageRepository repository;
 
     @BeforeEach
     void setUp() {
-        JdbcDataSource dataSource = new JdbcDataSource();
-        dataSource.setURL("jdbc:h2:mem:test_" + UUID.randomUUID()
+        h2DataSource = new JdbcDataSource();
+        h2DataSource.setURL("jdbc:h2:mem:test_" + UUID.randomUUID()
                 + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1");
-        dataSource.setUser("sa");
-        dataSource.setPassword("");
+        h2DataSource.setUser("sa");
+        h2DataSource.setPassword("");
 
         Flyway.configure()
-                .dataSource(dataSource)
+                .dataSource(h2DataSource)
                 .load()
                 .migrate();
 
         repository = new DatabaseUsageRepository();
-        repository.dataSource = dataSource;
+        repository.dataSource = h2DataSource;
         repository.apiRepository = apiRepository;
     }
 
@@ -296,14 +302,23 @@ class DatabaseUsageRepositoryTest {
         UsageItem equalTsItem = new UsageItem("Copilot", "AI Credits", "equal-ts", "credits", 30, 10, 20, 3.0);
         UsageItem newestItem = new UsageItem("Copilot", "AI Credits", "newest", "credits", 40, 10, 30, 4.0);
 
-        repository.save(new MonthlyUsageReport(
+        MonthlyUsageReport savedNewer = repository.save(new MonthlyUsageReport(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(2), List.of(newerItem))), t2));
+        assertThat(savedNewer.getDataSource()).isEqualTo(UsageDataSource.API);
+        assertThat(savedNewer.getFetchedAt()).isEqualTo(t2);
 
-        // Strictly older snapshot must be ignored (neither manifest nor items change)
-        repository.save(new MonthlyUsageReport(
-                "org", "alice", ym,
+        // Strictly older snapshot must be ignored and return the stored newer DATABASE snapshot
+        MonthlyUsageReport staleResult = repository.save(new MonthlyUsageReport(
+                "Org", "Alice", ym,
                 List.of(new DailyUsage(ym.atDay(1), List.of(staleItem))), t1));
+        assertThat(staleResult.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(staleResult.getOrg()).isEqualTo("Org");
+        assertThat(staleResult.getLogin()).isEqualTo("Alice");
+        assertThat(staleResult.getFetchedAt()).isEqualTo(t2);
+        assertThat(staleResult.getDailyUsages()).hasSize(1);
+        assertThat(staleResult.getDailyUsages().get(0).getDate()).isEqualTo(ym.atDay(2));
+        assertThat(staleResult.getDailyUsages().get(0).getItems()).containsExactly(newerItem);
 
         MonthlyUsageReport afterStale = repository.findByOrgAndUserAndMonth("org", "alice", ym);
         assertThat(afterStale.getFetchedAt()).isEqualTo(t2);
@@ -311,19 +326,21 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterStale.getDailyUsages().get(0).getDate()).isEqualTo(ym.atDay(2));
         assertThat(afterStale.getDailyUsages().get(0).getItems()).containsExactly(newerItem);
 
-        // Equal timestamp updates
-        repository.save(new MonthlyUsageReport(
+        // Equal timestamp updates and returns incoming snapshot
+        MonthlyUsageReport equalResult = repository.save(new MonthlyUsageReport(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(3), List.of(equalTsItem))), t2));
+        assertThat(equalResult.getDataSource()).isEqualTo(UsageDataSource.API);
 
         MonthlyUsageReport afterEqual = repository.findByOrgAndUserAndMonth("org", "alice", ym);
         assertThat(afterEqual.getFetchedAt()).isEqualTo(t2);
         assertThat(afterEqual.getDailyUsages().get(0).getItems()).containsExactly(equalTsItem);
 
-        // Newer timestamp updates
-        repository.save(new MonthlyUsageReport(
+        // Newer timestamp updates and returns incoming snapshot
+        MonthlyUsageReport newerResult = repository.save(new MonthlyUsageReport(
                 "org", "alice", ym,
                 List.of(new DailyUsage(ym.atDay(4), List.of(newestItem))), t3));
+        assertThat(newerResult.getDataSource()).isEqualTo(UsageDataSource.API);
 
         MonthlyUsageReport afterNewer = repository.findByOrgAndUserAndMonth("org", "alice", ym);
         assertThat(afterNewer.getFetchedAt()).isEqualTo(t3);
@@ -337,16 +354,23 @@ class DatabaseUsageRepositoryTest {
         Instant t2 = Instant.parse("2025-05-02T00:00:00Z");
         Instant t3 = Instant.parse("2025-05-03T00:00:00Z");
 
-        repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview savedNewer = repository.save(new OrgCreditPoolOverview(
                 "org", ym,
                 new BigDecimal("200"), new BigDecimal("100"), new BigDecimal("100"), new BigDecimal("20"),
                 null, new BigDecimal("500"), true, t2));
+        assertThat(savedNewer.getDataSource()).isEqualTo(UsageDataSource.API);
 
-        // Strictly older snapshot must be ignored
-        repository.save(new OrgCreditPoolOverview(
-                "org", ym,
+        // Strictly older snapshot must be ignored and return stored newer DATABASE snapshot
+        OrgCreditPoolOverview staleResult = repository.save(new OrgCreditPoolOverview(
+                "Org", ym,
                 new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
                 null, null, false, t1));
+        assertThat(staleResult.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(staleResult.getOrg()).isEqualTo("Org");
+        assertThat(staleResult.getFetchedAt()).isEqualTo(t2);
+        assertThat(staleResult.getTotalGrossQuantity()).isEqualByComparingTo("200");
+        assertThat(staleResult.getAdditionalBudgetCredits()).isEqualByComparingTo("500");
+        assertThat(staleResult.isPreventFurtherUsage()).isTrue();
 
         OrgCreditPoolOverview afterStale = repository.findOrgCreditPoolUsage("org", ym);
         assertThat(afterStale.getFetchedAt()).isEqualTo(t2);
@@ -355,10 +379,11 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterStale.isPreventFurtherUsage()).isTrue();
 
         // Equal timestamp updates
-        repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview equalResult = repository.save(new OrgCreditPoolOverview(
                 "org", ym,
                 new BigDecimal("220"), new BigDecimal("110"), new BigDecimal("110"), new BigDecimal("22"),
                 null, new BigDecimal("600"), false, t2));
+        assertThat(equalResult.getDataSource()).isEqualTo(UsageDataSource.API);
 
         OrgCreditPoolOverview afterEqual = repository.findOrgCreditPoolUsage("org", ym);
         assertThat(afterEqual.getFetchedAt()).isEqualTo(t2);
@@ -367,16 +392,184 @@ class DatabaseUsageRepositoryTest {
         assertThat(afterEqual.isPreventFurtherUsage()).isFalse();
 
         // Newer timestamp updates
-        repository.save(new OrgCreditPoolOverview(
+        OrgCreditPoolOverview newerResult = repository.save(new OrgCreditPoolOverview(
                 "org", ym,
                 new BigDecimal("300"), new BigDecimal("150"), new BigDecimal("150"), new BigDecimal("30"),
                 null, null, true, t3));
+        assertThat(newerResult.getDataSource()).isEqualTo(UsageDataSource.API);
 
         OrgCreditPoolOverview afterNewer = repository.findOrgCreditPoolUsage("org", ym);
         assertThat(afterNewer.getFetchedAt()).isEqualTo(t3);
         assertThat(afterNewer.getTotalGrossQuantity()).isEqualByComparingTo("300");
         assertThat(afterNewer.getAdditionalBudgetCredits()).isNull();
         assertThat(afterNewer.isPreventFurtherUsage()).isTrue();
+    }
+
+    @Test
+    void userReport_saveRetriesOnUniqueViolationAndReturnsWinningNewerSnapshot() {
+        YearMonth ym = YearMonth.of(2025, 3);
+        Instant older = Instant.parse("2025-04-01T00:00:00Z");
+        Instant newer = Instant.parse("2025-04-02T00:00:00Z");
+        UsageItem competingItem = new UsageItem("Copilot", "AI Credits", "winner", "credits", 50, 20, 30, 5.0);
+        UsageItem losingItem = new UsageItem("Copilot", "AI Credits", "loser", "credits", 1, 0, 1, 0.25);
+
+        AtomicBoolean injected = new AtomicBoolean(false);
+        repository.dataSource = injectBeforeFirstInsert("INSERT INTO user_fetch_manifest", injected, () -> {
+            DatabaseUsageRepository competitor = new DatabaseUsageRepository();
+            competitor.dataSource = h2DataSource;
+            competitor.save(new MonthlyUsageReport(
+                    "org", "alice", ym,
+                    List.of(new DailyUsage(ym.atDay(10), List.of(competingItem))), newer));
+        });
+
+        MonthlyUsageReport result = repository.save(new MonthlyUsageReport(
+                "Org", "Alice", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(losingItem))), older));
+
+        assertThat(injected.get()).isTrue();
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(result.getOrg()).isEqualTo("Org");
+        assertThat(result.getLogin()).isEqualTo("Alice");
+        assertThat(result.getFetchedAt()).isEqualTo(newer);
+        assertThat(result.getDailyUsages()).hasSize(1);
+        assertThat(result.getDailyUsages().get(0).getItems()).containsExactly(competingItem);
+    }
+
+    @Test
+    void userReport_saveRetriesOnUniqueViolationAndOverwritesOlderCompetitor() {
+        YearMonth ym = YearMonth.of(2025, 2);
+        Instant older = Instant.parse("2025-03-01T00:00:00Z");
+        Instant newer = Instant.parse("2025-03-02T00:00:00Z");
+        UsageItem competingItem = new UsageItem("Copilot", "AI Credits", "older", "credits", 1, 0, 1, 0.25);
+        UsageItem winningItem = new UsageItem("Copilot", "AI Credits", "newer", "credits", 50, 20, 30, 5.0);
+
+        AtomicBoolean injected = new AtomicBoolean(false);
+        repository.dataSource = injectBeforeFirstInsert("INSERT INTO user_fetch_manifest", injected, () -> {
+            DatabaseUsageRepository competitor = new DatabaseUsageRepository();
+            competitor.dataSource = h2DataSource;
+            competitor.save(new MonthlyUsageReport(
+                    "org", "alice", ym,
+                    List.of(new DailyUsage(ym.atDay(1), List.of(competingItem))), older));
+        });
+
+        MonthlyUsageReport incoming = new MonthlyUsageReport(
+                "org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(10), List.of(winningItem))), newer);
+        MonthlyUsageReport result = repository.save(incoming);
+
+        assertThat(injected.get()).isTrue();
+        assertThat(result).isSameAs(incoming);
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.API);
+
+        MonthlyUsageReport stored = repository.findByOrgAndUserAndMonth("org", "alice", ym);
+        assertThat(stored.getFetchedAt()).isEqualTo(newer);
+        assertThat(stored.getDailyUsages().get(0).getItems()).containsExactly(winningItem);
+    }
+
+    @Test
+    void orgPool_saveRetriesOnUniqueViolationAndReturnsWinningNewerSnapshot() {
+        YearMonth ym = YearMonth.of(2025, 1);
+        Instant older = Instant.parse("2025-02-01T00:00:00Z");
+        Instant newer = Instant.parse("2025-02-02T00:00:00Z");
+
+        AtomicBoolean injected = new AtomicBoolean(false);
+        repository.dataSource = injectBeforeFirstInsert("INSERT INTO org_pool_usage", injected, () -> {
+            DatabaseUsageRepository competitor = new DatabaseUsageRepository();
+            competitor.dataSource = h2DataSource;
+            competitor.save(new OrgCreditPoolOverview(
+                    "org", ym,
+                    new BigDecimal("400"), new BigDecimal("200"), new BigDecimal("200"), new BigDecimal("40"),
+                    null, new BigDecimal("1000"), true, newer));
+        });
+
+        OrgCreditPoolOverview result = repository.save(new OrgCreditPoolOverview(
+                "Org", ym,
+                new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
+                null, null, false, older));
+
+        assertThat(injected.get()).isTrue();
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(result.getOrg()).isEqualTo("Org");
+        assertThat(result.getFetchedAt()).isEqualTo(newer);
+        assertThat(result.getTotalGrossQuantity()).isEqualByComparingTo("400");
+        assertThat(result.getAdditionalBudgetCredits()).isEqualByComparingTo("1000");
+        assertThat(result.isPreventFurtherUsage()).isTrue();
+    }
+
+    @Test
+    void orgPool_saveRetriesOnUniqueViolationAndOverwritesOlderCompetitor() {
+        YearMonth ym = YearMonth.of(2024, 12);
+        Instant older = Instant.parse("2025-01-01T00:00:00Z");
+        Instant newer = Instant.parse("2025-01-02T00:00:00Z");
+
+        AtomicBoolean injected = new AtomicBoolean(false);
+        repository.dataSource = injectBeforeFirstInsert("INSERT INTO org_pool_usage", injected, () -> {
+            DatabaseUsageRepository competitor = new DatabaseUsageRepository();
+            competitor.dataSource = h2DataSource;
+            competitor.save(new OrgCreditPoolOverview(
+                    "org", ym,
+                    new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("5"), new BigDecimal("1"),
+                    null, null, false, older));
+        });
+
+        OrgCreditPoolOverview incoming = new OrgCreditPoolOverview(
+                "org", ym,
+                new BigDecimal("400"), new BigDecimal("200"), new BigDecimal("200"), new BigDecimal("40"),
+                null, new BigDecimal("1000"), true, newer);
+        OrgCreditPoolOverview result = repository.save(incoming);
+
+        assertThat(injected.get()).isTrue();
+        assertThat(result).isSameAs(incoming);
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.API);
+
+        OrgCreditPoolOverview stored = repository.findOrgCreditPoolUsage("org", ym);
+        assertThat(stored.getFetchedAt()).isEqualTo(newer);
+        assertThat(stored.getTotalGrossQuantity()).isEqualByComparingTo("400");
+        assertThat(stored.getAdditionalBudgetCredits()).isEqualByComparingTo("1000");
+        assertThat(stored.isPreventFurtherUsage()).isTrue();
+    }
+
+    private DataSource injectBeforeFirstInsert(String sqlPrefix, AtomicBoolean injected, Runnable competingCommit) {
+        return (DataSource) Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(),
+                new Class<?>[]{DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName()) && (args == null || args.length == 0)) {
+                        Connection realConn = h2DataSource.getConnection();
+                        return wrapConnection(realConn, sqlPrefix, injected, competingCommit);
+                    }
+                    return invokeUnwrapping(h2DataSource, method, args);
+                });
+    }
+
+    private static Connection wrapConnection(Connection realConn,
+                                             String sqlPrefix,
+                                             AtomicBoolean injected,
+                                             Runnable competingCommit) {
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())
+                            && args != null
+                            && args.length >= 1
+                            && args[0] instanceof String sql
+                            && sql.stripLeading().startsWith(sqlPrefix)
+                            && injected.compareAndSet(false, true)) {
+                        competingCommit.run();
+                    }
+                    return invokeUnwrapping(realConn, method, args);
+                });
+    }
+
+    private static Object invokeUnwrapping(Object target,
+                                           java.lang.reflect.Method method,
+                                           Object[] args) throws Throwable {
+        try {
+            return method.invoke(target, args);
+        } catch (InvocationTargetException ex) {
+            throw ex.getTargetException();
+        }
     }
 
     @Test

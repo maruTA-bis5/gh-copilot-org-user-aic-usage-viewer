@@ -22,11 +22,13 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Instant;
 import java.time.YearMonth;
 import java.time.LocalDate;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -186,6 +188,48 @@ class GitHubApiUsageRepositoryTest {
         assertThat(report.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(report.getDailyUsages()).hasSize(1);
         assertThat(report.getDailyUsages().get(0).getDate().getDayOfMonth()).isEqualTo(14);
+    }
+
+    @Test
+    void findByOrgAndUserAndMonth_capturesFetchedAtBeforeApiCallsComplete() {
+        YearMonth feb2025 = YearMonth.of(2025, 2);
+        Instant before = Instant.now();
+        AtomicReference<Instant> completedAt = new AtomicReference<>();
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2025), eq(2), anyInt(), eq("alice")))
+                .thenAnswer(inv -> {
+                    int day = inv.getArgument(3);
+                    if (day == 28) {
+                        Thread.sleep(10);
+                        completedAt.set(Instant.now());
+                    }
+                    return new AiCreditUsageResponse();
+                });
+
+        var report = repository.findByOrgAndUserAndMonth("org", "alice", feb2025);
+
+        assertThat(completedAt.get()).isNotNull();
+        assertThat(report.getFetchedAt()).isAfterOrEqualTo(before);
+        assertThat(report.getFetchedAt()).isBefore(completedAt.get());
+    }
+
+    @Test
+    void findOrgCreditPoolUsage_capturesFetchedAtBeforeApiCallsComplete() {
+        Instant before = Instant.now();
+        AtomicReference<Instant> completedAt = new AtomicReference<>();
+        when(billingClient.getAiCreditUsage("org", 2026, 9, null))
+                .thenAnswer(inv -> {
+                    Thread.sleep(10);
+                    completedAt.set(Instant.now());
+                    return buildResponse(12, 6.0);
+                });
+        when(billingClient.getBudgets("org", 100, 1, null, null))
+                .thenReturn(buildBudgetsResponse(matchingBudget(10, true)));
+
+        var result = repository.findOrgCreditPoolUsage("org", YearMonth.of(2026, 9));
+
+        assertThat(completedAt.get()).isNotNull();
+        assertThat(result.getFetchedAt()).isAfterOrEqualTo(before);
+        assertThat(result.getFetchedAt()).isBefore(completedAt.get());
     }
 
     @Test
