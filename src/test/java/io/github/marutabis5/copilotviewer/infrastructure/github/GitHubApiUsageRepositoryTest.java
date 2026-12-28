@@ -194,32 +194,32 @@ class GitHubApiUsageRepositoryTest {
     void findByOrgAndUserAndMonth_capturesFetchedAtBeforeApiCallsComplete() {
         YearMonth feb2025 = YearMonth.of(2025, 2);
         Instant before = Instant.now();
-        AtomicReference<Instant> completedAt = new AtomicReference<>();
+        AtomicReference<Instant> firstCallEnteredAt = new AtomicReference<>();
         when(billingClient.getAiCreditUsage(eq("org"), eq(2025), eq(2), anyInt(), eq("alice")))
                 .thenAnswer(inv -> {
                     int day = inv.getArgument(3);
-                    if (day == 28) {
+                    if (day == 1) {
                         Thread.sleep(10);
-                        completedAt.set(Instant.now());
+                        firstCallEnteredAt.set(Instant.now());
                     }
                     return new AiCreditUsageResponse();
                 });
 
         var report = repository.findByOrgAndUserAndMonth("org", "alice", feb2025);
 
-        assertThat(completedAt.get()).isNotNull();
+        assertThat(firstCallEnteredAt.get()).isNotNull();
         assertThat(report.getFetchedAt()).isAfterOrEqualTo(before);
-        assertThat(report.getFetchedAt()).isBefore(completedAt.get());
+        assertThat(report.getFetchedAt()).isBefore(firstCallEnteredAt.get());
     }
 
     @Test
     void findOrgCreditPoolUsage_capturesFetchedAtBeforeApiCallsComplete() {
         Instant before = Instant.now();
-        AtomicReference<Instant> completedAt = new AtomicReference<>();
+        AtomicReference<Instant> firstCallEnteredAt = new AtomicReference<>();
         when(billingClient.getAiCreditUsage("org", 2026, 9, null))
                 .thenAnswer(inv -> {
                     Thread.sleep(10);
-                    completedAt.set(Instant.now());
+                    firstCallEnteredAt.set(Instant.now());
                     return buildResponse(12, 6.0);
                 });
         when(billingClient.getBudgets("org", 100, 1, null, null))
@@ -227,9 +227,9 @@ class GitHubApiUsageRepositoryTest {
 
         var result = repository.findOrgCreditPoolUsage("org", YearMonth.of(2026, 9));
 
-        assertThat(completedAt.get()).isNotNull();
+        assertThat(firstCallEnteredAt.get()).isNotNull();
         assertThat(result.getFetchedAt()).isAfterOrEqualTo(before);
-        assertThat(result.getFetchedAt()).isBefore(completedAt.get());
+        assertThat(result.getFetchedAt()).isBefore(firstCallEnteredAt.get());
     }
 
     @Test

@@ -166,32 +166,35 @@ public class CopilotUsageService {
     public OrgCreditPoolOverview getOrgCreditPoolOverview(YearMonth yearMonth, boolean forceRefresh) {
         YearMonth ym    = validateYearMonth(yearMonth);
         String orgValue = validateOrg(org);
-        boolean currentMonth = ym.equals(currentUtcMonth());
 
         LOG.infof("Org credit pool query started: org=%s, yearMonth=%s, forceRefresh=%s",
                 orgValue, ym, forceRefresh);
         long startNs = System.nanoTime();
 
-        CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
         BigDecimal poolCapacity = null;
-        // Re-check after billing lookup so a UTC month rollover leaves historical capacity unavailable.
         if (ym.equals(currentUtcMonth())) {
-            poolCapacity = apiRepository.findCopilotSeatAssignmentDates(orgValue).stream()
-                    .map(date -> PoolCapacityCalculator.calculateSeatCredits(
-                            billingInfo.getPlanType(), date, ym))
-                    .reduce(BigDecimal.ZERO, BigDecimal::add);
-            // Re-check after seat lookup completes in case the month rolled over in flight.
-            if (!ym.equals(currentUtcMonth())) {
-                poolCapacity = null;
+            CopilotBillingInfo billingInfo = requireBillingInfo(orgValue, ym);
+            // Re-check after billing lookup so a UTC month rollover leaves historical capacity unavailable.
+            if (ym.equals(currentUtcMonth())) {
+                poolCapacity = apiRepository.findCopilotSeatAssignmentDates(orgValue).stream()
+                        .map(date -> PoolCapacityCalculator.calculateSeatCredits(
+                                billingInfo.getPlanType(), date, ym))
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
             }
         }
 
         OrgCreditPoolOverview rawOverview;
-        if (!currentMonth && forceRefresh) {
+        if (forceRefresh && !ym.equals(currentUtcMonth())) {
             rawOverview = databaseRepository.save(apiRepository.findOrgCreditPoolUsage(orgValue, ym));
         } else {
             UsageRepository repository = selectRepository(ym);
             rawOverview = repository.findOrgCreditPoolUsage(orgValue, ym);
+        }
+
+        // Re-check after seat lookup and usage fetch so any UTC month rollover leaves
+        // historical pool capacity (and derived metrics) unavailable.
+        if (poolCapacity != null && !ym.equals(currentUtcMonth())) {
+            poolCapacity = null;
         }
 
         OrgCreditPoolOverview overview = new OrgCreditPoolOverview(

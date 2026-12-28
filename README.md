@@ -158,7 +158,7 @@ webapp/
 * **Empty-month manifest caching** – `user_fetch_manifest` tracks fetched `(org, login, year_month)` keys (normalized case-insensitively) so empty past months are served from PostgreSQL instead of re-querying the API.
 * **Org pool cache scope** – `org_pool_usage` caches monthly usage totals and the additional-budget snapshot (`additional_budget_credits`, `prevent_further_usage`). Live seat-derived `totalPoolCapacity` and `CopilotBillingInfo` are never persisted.
 * **Manual re-fetch from UI** – both pages display the data provenance (`Source: Database` or `Source: GitHub API`) alongside the fetch timestamp. A **Re-fetch from API** button appears only when displaying a past-month result loaded from the database cache (including cached empty past months on `index.xhtml`). Clicking it performs an AJAX postback without redirecting, fetches fresh data from the GitHub API, overwrites the cached row(s) unless a newer snapshot already won in PostgreSQL, and displays the winning snapshot.
-* **Cached data serving & PAT revocation policy** – past-month cache hits intentionally serve data directly from PostgreSQL without calling the GitHub API to reduce API traffic. Because cached rows are not re-authorized against GitHub on every read, revoking or narrowing `GITHUB_PAT` does not invalidate already-cached data. Enforce access control at the viewer/network/database boundary (keep the app on `127.0.0.1` or behind an authenticating reverse proxy), and truncate/clear the cached tables (`user_usage_items`, `user_fetch_manifest`, `org_pool_usage`) when revoking visibility to previously cached data.
+* **Cached data serving & PAT revocation policy** – past-month cache hits intentionally serve data directly from PostgreSQL without calling the GitHub API to reduce API traffic. Because cached rows are not re-authorized against GitHub on every read, revoking or narrowing `GITHUB_PAT` does not invalidate already-cached data. Enforce access control at the viewer/network/database boundary (keep the app on `127.0.0.1` or behind an authenticating reverse proxy). When revoking visibility to previously cached data, **stop the application** (or revoke its database write access) **before** truncating/clearing the cached tables (`user_usage_items`, `user_fetch_manifest`, `org_pool_usage`) so no in-flight API fetch can re-insert rows after the purge.
 * **Automatic schema migrations** – Flyway (`flyway-core` + `flyway-database-postgresql`) migrates the PostgreSQL schema at CDI `ApplicationScoped` startup via `DatabaseMigrationRunner`.
 * **Per-day API calls** – the GitHub AI-credit usage API (`GET /organizations/{org}/settings/billing/ai_credit/usage`) is called once per day of the requested month to produce a daily breakdown.
 * **Fixed-delay retry** – up to 2 retries with a fixed 1-second delay on HTTP 429 / 5xx; non-retryable errors (4xx except 429) are surfaced immediately.
@@ -205,10 +205,12 @@ is unavailable (an HTTP 404 or empty response), the user page still displays
 usage and shows the seat-included credits as "Unavailable", with a warning and a diagnostic
 log. Other API errors are reported normally.
 
-The organization pool page calculates included capacity, remaining credits, and
-usage rate only for the current UTC month. For past months these values are
-unavailable, and current seat assignments are not queried; historical usage and
-the additional-budget information remain visible after billing and plan validation.
+The organization pool page performs Copilot billing/plan validation and seat
+lookups, and calculates included capacity, remaining credits, and usage rate,
+only for the current UTC month. For past months these values are unavailable,
+historical usage and the additional-budget snapshot are served from PostgreSQL
+(with zero GitHub API calls on cache hits), and current billing or seat
+endpoints are not queried.
 
 ## License
 

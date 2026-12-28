@@ -243,10 +243,8 @@ class CopilotUsageServiceTest {
     }
 
     @Test
-    void getOrgCreditPoolOverview_pastMonthSkipsSeatsAndLeavesCapacityUnavailable() {
+    void getOrgCreditPoolOverview_pastMonthSkipsBillingAndSeatsAndLeavesCapacityUnavailable() {
         YearMonth ym = YearMonth.now(ZoneOffset.UTC).minusMonths(1);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
-                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
         when(databaseRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
                 .thenReturn(new OrgCreditPoolOverview(
                         TEST_ORG, ym, BigDecimal.valueOf(30), BigDecimal.valueOf(20),
@@ -271,10 +269,8 @@ class CopilotUsageServiceTest {
         assertThat(result.getCreditBudgetOverage()).isZero();
         assertThat(result.isPreventFurtherUsage()).isTrue();
         assertThat(result.getFetchedAt()).isEqualTo(Instant.EPOCH);
-        verify(apiRepository).findCopilotBillingInfo(TEST_ORG);
         verify(databaseRepository).findOrgCreditPoolUsage(TEST_ORG, ym);
-        verify(apiRepository, never()).findOrgCreditPoolUsage(anyString(), any());
-        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+        verifyNoInteractions(apiRepository);
     }
 
     @Test
@@ -284,8 +280,6 @@ class CopilotUsageServiceTest {
                 TEST_ORG, ym, BigDecimal.valueOf(30), BigDecimal.valueOf(20),
                 BigDecimal.valueOf(12), BigDecimal.valueOf(6), null,
                 BigDecimal.valueOf(1000), true, Instant.EPOCH, UsageDataSource.API);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
-                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
         when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(rawApi);
         when(databaseRepository.save(rawApi)).thenReturn(rawApi);
 
@@ -294,6 +288,7 @@ class CopilotUsageServiceTest {
         assertThat(result.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(result.isPoolCapacityAvailable()).isFalse();
         verify(apiRepository).findOrgCreditPoolUsage(TEST_ORG, ym);
+        verify(apiRepository, never()).findCopilotBillingInfo(anyString());
         verify(databaseRepository).save(rawApi);
         verify(databaseRepository, never()).findOrgCreditPoolUsage(anyString(), any());
     }
@@ -309,8 +304,6 @@ class CopilotUsageServiceTest {
                 TEST_ORG, ym, BigDecimal.valueOf(40), BigDecimal.valueOf(25),
                 BigDecimal.valueOf(15), BigDecimal.valueOf(7), null,
                 BigDecimal.valueOf(500), true, Instant.parse("2026-01-02T00:00:00Z"), UsageDataSource.DATABASE);
-        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
-                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
         when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(staleApi);
         when(databaseRepository.save(staleApi)).thenReturn(newerDb);
 
@@ -322,6 +315,7 @@ class CopilotUsageServiceTest {
         assertThat(result.isPreventFurtherUsage()).isTrue();
         assertThat(result.getFetchedAt()).isEqualTo(Instant.parse("2026-01-02T00:00:00Z"));
         assertThat(result.isPoolCapacityAvailable()).isFalse();
+        verify(apiRepository, never()).findCopilotBillingInfo(anyString());
     }
 
     @Test
@@ -505,8 +499,8 @@ class CopilotUsageServiceTest {
     }
 
     @Test
-    void getOrgCreditPoolOverview_withoutBillingInfoStillFails() {
-        YearMonth ym = YearMonth.now(ZoneOffset.UTC).minusMonths(1);
+    void getOrgCreditPoolOverview_currentMonthWithoutBillingInfoFails() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> service.getOrgCreditPoolOverview(ym))
@@ -517,8 +511,8 @@ class CopilotUsageServiceTest {
     }
 
     @Test
-    void getOrgCreditPoolOverview_pastMonthStillValidatesPlan() {
-        YearMonth ym = YearMonth.now(ZoneOffset.UTC).minusMonths(1);
+    void getOrgCreditPoolOverview_currentMonthValidatesPlan() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         when(apiRepository.findCopilotBillingInfo(TEST_ORG))
                 .thenReturn(Optional.of(new CopilotBillingInfo(1, "unknown")));
 
@@ -530,8 +524,8 @@ class CopilotUsageServiceTest {
     }
 
     @Test
-    void getOrgCreditPoolOverview_pastMonthPropagatesBillingApiFailure() {
-        YearMonth ym = YearMonth.now(ZoneOffset.UTC).minusMonths(1);
+    void getOrgCreditPoolOverview_currentMonthPropagatesBillingApiFailure() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         GitHubApiException failure = new GitHubApiException(403, "Forbidden");
         when(apiRepository.findCopilotBillingInfo(TEST_ORG)).thenThrow(failure);
 
@@ -597,6 +591,57 @@ class CopilotUsageServiceTest {
         assertThat(result.getRemainingPool()).isNull();
         assertThat(result.getUsageRatePercent()).isNull();
         verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+    }
+
+    @Test
+    void getOrgCreditPoolOverview_rolloverDuringBillingWithForceRefreshRefreshesAndSaves() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
+        AtomicReference<YearMonth> clockMonth = new AtomicReference<>(ym);
+        CopilotUsageService rolloverService = serviceWithClock(clockMonth);
+        OrgCreditPoolOverview rawApi = emptyOverview(ym);
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenAnswer(inv -> {
+                    // Simulate UTC month rolling over during billing lookup
+                    clockMonth.set(ym.plusMonths(1));
+                    return Optional.of(new CopilotBillingInfo(2, "business"));
+                });
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(rawApi);
+        when(databaseRepository.save(rawApi)).thenReturn(rawApi);
+
+        OrgCreditPoolOverview result = rolloverService.getOrgCreditPoolOverview(ym, true);
+
+        assertThat(result.isPoolCapacityAvailable()).isFalse();
+        assertThat(result.getTotalPoolCapacity()).isNull();
+        verify(apiRepository, never()).findCopilotSeatAssignmentDates(anyString());
+        verify(apiRepository).findOrgCreditPoolUsage(TEST_ORG, ym);
+        verify(databaseRepository).save(rawApi);
+    }
+
+    @Test
+    void getOrgCreditPoolOverview_rechecksUtcMonthAfterUsageFetchCompletes() {
+        YearMonth ym = YearMonth.now(ZoneOffset.UTC);
+        AtomicReference<YearMonth> clockMonth = new AtomicReference<>(ym);
+        CopilotUsageService rolloverService = serviceWithClock(clockMonth);
+        OrgCreditPoolOverview rawApi = emptyOverview(ym);
+        when(apiRepository.findCopilotBillingInfo(TEST_ORG))
+                .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
+        when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
+                .thenReturn(List.of(ym.atDay(1)));
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
+                .thenAnswer(inv -> {
+                    // Simulate UTC month rolling over while usage fetch is in flight
+                    clockMonth.set(ym.plusMonths(1));
+                    return rawApi;
+                });
+
+        OrgCreditPoolOverview result = rolloverService.getOrgCreditPoolOverview(ym);
+
+        assertThat(result.isPoolCapacityAvailable()).isFalse();
+        assertThat(result.getTotalPoolCapacity()).isNull();
+        assertThat(result.getRemainingPool()).isNull();
+        assertThat(result.getUsageRatePercent()).isNull();
+        verify(apiRepository).findCopilotSeatAssignmentDates(TEST_ORG);
+        verify(apiRepository).findOrgCreditPoolUsage(TEST_ORG, ym);
     }
 
     @Test
