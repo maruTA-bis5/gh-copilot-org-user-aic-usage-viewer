@@ -132,6 +132,32 @@ class CopilotUsageServiceTest {
     }
 
     @Test
+    void findUsage_forceRefreshPropagatesApiFailureWithoutTouchingCache() {
+        YearMonth ym = YearMonth.of(2025, 1);
+        GitHubApiException failure = new GitHubApiException(403, "Forbidden");
+        when(apiRepository.findByOrgAndUserAndMonth(TEST_ORG, "octocat", ym)).thenThrow(failure);
+
+        assertThatThrownBy(() -> service.findUsage("octocat", ym.toString(), true)).isSameAs(failure);
+
+        verifyNoInteractions(databaseRepository);
+    }
+
+    @Test
+    void getOrgCreditPoolOverview_forceRefreshPropagatesSaveFailure() {
+        YearMonth ym = YearMonth.of(2025, 1);
+        OrgCreditPoolOverview apiOverview = emptyOverview(ym);
+        IllegalStateException failure = new IllegalStateException("Database unavailable");
+        when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym)).thenReturn(apiOverview);
+        when(databaseRepository.save(apiOverview)).thenThrow(failure);
+
+        assertThatThrownBy(() -> service.getOrgCreditPoolOverview(ym, true)).isSameAs(failure);
+
+        verify(apiRepository).findOrgCreditPoolUsage(TEST_ORG, ym);
+        verify(databaseRepository).save(apiOverview);
+        verifyNoMoreInteractions(apiRepository, databaseRepository);
+    }
+
+    @Test
     void findUsage_forceRefresh_currentMonth_fetchesFromApiAndNeverPersists() {
         YearMonth ym = YearMonth.now(ZoneOffset.UTC);
         MonthlyUsageReport apiReport = buildReport("octocat", ym, UsageDataSource.API);

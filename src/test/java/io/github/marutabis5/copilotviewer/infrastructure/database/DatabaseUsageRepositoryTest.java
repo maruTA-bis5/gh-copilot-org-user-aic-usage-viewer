@@ -7,7 +7,6 @@ import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository;
-import org.flywaydb.core.Flyway;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,6 +19,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
@@ -29,6 +29,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -51,10 +52,9 @@ class DatabaseUsageRepositoryTest {
         h2DataSource.setUser("sa");
         h2DataSource.setPassword("");
 
-        Flyway.configure()
-                .dataSource(h2DataSource)
-                .load()
-                .migrate();
+        DatabaseMigrationRunner migrationRunner = new DatabaseMigrationRunner();
+        migrationRunner.dataSource = h2DataSource;
+        migrationRunner.onStart(new Object());
 
         repository = new DatabaseUsageRepository();
         repository.dataSource = h2DataSource;
@@ -165,6 +165,82 @@ class DatabaseUsageRepositoryTest {
         assertThat(cleared.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
         assertThat(cleared.isEmpty()).isTrue();
         assertThat(cleared.getFetchedAt()).isEqualTo(thirdFetched);
+        verifyNoInteractions(apiRepository);
+    }
+
+    @Test
+    void userReport_failedReplacementPreservesPreviousManifestAndItems() throws SQLException {
+        YearMonth ym = YearMonth.of(2025, 8);
+        Instant fetchedAt = Instant.parse("2025-09-01T10:00:00Z");
+        UsageItem cached = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 10, 5, 5, 1);
+        repository.save(new MonthlyUsageReport("org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt));
+
+        // Reject one replacement item at the database, after the replacement transaction starts.
+        try (var conn = h2DataSource.getConnection(); var statement = conn.createStatement()) {
+            statement.executeUpdate("ALTER TABLE user_usage_items ADD CHECK (model <> 'rejected-model')");
+        }
+        UsageItem valid = new UsageItem("Copilot", "AI Credits", "replacement", "credits", 20, 0, 20, 2);
+        UsageItem invalid = new UsageItem("Copilot", "AI Credits", "rejected-model", "credits", 30, 0, 30, 3);
+        MonthlyUsageReport replacement = new MonthlyUsageReport("org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(2), List.of(valid, invalid))), fetchedAt.plusSeconds(60));
+
+        assertThatThrownBy(() -> repository.save(replacement))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCauseInstanceOf(SQLException.class);
+
+        MonthlyUsageReport loaded = repository.findByOrgAndUserAndMonth("org", "alice", ym);
+        assertThat(loaded.getDataSource()).isEqualTo(UsageDataSource.DATABASE);
+        assertThat(loaded.getFetchedAt()).isEqualTo(fetchedAt);
+        assertThat(loaded.getDailyUsages()).singleElement().satisfies(day -> {
+            assertThat(day.getDate()).isEqualTo(ym.atDay(1));
+            assertThat(day.getItems()).containsExactly(cached);
+        });
+        verifyNoInteractions(apiRepository);
+    }
+
+    @Test
+    void userReport_replacingOneKeyPreservesOtherOrgsUsersAndMonths() {
+        YearMonth ym = YearMonth.of(2025, 8);
+        Instant fetchedAt = Instant.parse("2025-09-01T10:00:00Z");
+        UsageItem cached = new UsageItem("Copilot", "AI Credits", "cached-model", "credits", 10, 5, 5, 1);
+        List<MonthlyUsageReport> neighbors = List.of(
+                new MonthlyUsageReport("other-org", "alice", ym,
+                        List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt),
+                new MonthlyUsageReport("org", "bob", ym,
+                        List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt),
+                new MonthlyUsageReport("org", "alice", ym.minusMonths(1),
+                        List.of(new DailyUsage(ym.minusMonths(1).atDay(1), List.of(cached))), fetchedAt));
+        neighbors.forEach(repository::save);
+        repository.save(new MonthlyUsageReport("org", "alice", ym,
+                List.of(new DailyUsage(ym.atDay(1), List.of(cached))), fetchedAt));
+
+        repository.save(new MonthlyUsageReport("org", "alice", ym, List.of(), fetchedAt.plusSeconds(60)));
+
+        assertThat(repository.findByOrgAndUserAndMonth("org", "alice", ym).isEmpty()).isTrue();
+        for (MonthlyUsageReport neighbor : neighbors) {
+            MonthlyUsageReport loaded = repository.findByOrgAndUserAndMonth(
+                    neighbor.getOrg(), neighbor.getLogin(), neighbor.getYearMonth());
+            assertThat(loaded.getFetchedAt()).isEqualTo(fetchedAt);
+            assertThat(loaded.getDailyUsages()).singleElement()
+                    .satisfies(day -> assertThat(day.getItems()).containsExactly(cached));
+        }
+        verifyNoInteractions(apiRepository);
+    }
+
+    @Test
+    void unavailableDatabaseFailsClosedForBothHistoricalReads(@Mock DataSource unavailable) throws SQLException {
+        SQLException outage = new SQLException("Database connection unavailable", "08006");
+        when(unavailable.getConnection()).thenThrow(outage);
+        repository.dataSource = unavailable;
+        YearMonth ym = YearMonth.of(2025, 8);
+
+        assertThatThrownBy(() -> repository.findByOrgAndUserAndMonth("org", "alice", ym))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCause(outage);
+        assertThatThrownBy(() -> repository.findOrgCreditPoolUsage("org", ym))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCause(outage);
         verifyNoInteractions(apiRepository);
     }
 
