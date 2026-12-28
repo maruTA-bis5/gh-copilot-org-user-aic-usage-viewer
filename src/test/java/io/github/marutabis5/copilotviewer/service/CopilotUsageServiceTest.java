@@ -714,34 +714,43 @@ class CopilotUsageServiceTest {
         service.clock = mutableUtcClock(nowRef);
         YearMonth ym = YearMonth.of(2026, 12);
         MonthlyUsageReport daily = buildOrgDailyReport(ym);
-        CountDownLatch overviewDone = new CountDownLatch(1);
 
         when(apiRepository.findCopilotBillingInfo(TEST_ORG))
                 .thenReturn(Optional.of(new CopilotBillingInfo(2, "business")));
         when(apiRepository.findCopilotSeatAssignmentDates(TEST_ORG))
                 .thenReturn(List.of(ym.atDay(1)));
         when(apiRepository.findOrgCreditPoolUsage(TEST_ORG, ym))
-                .thenAnswer(inv -> {
-                    overviewDone.countDown();
-                    return emptyOverview(ym);
-                });
+                .thenReturn(emptyOverview(ym));
         when(apiRepository.findOrgDailyUsage(TEST_ORG, ym))
                 .thenAnswer(inv -> {
-                    if (!overviewDone.await(5, TimeUnit.SECONDS)) {
-                        throw new IllegalStateException("Timed out waiting for overview to finish");
-                    }
-                    // Simulate UTC month rolling over while waiting on daily usage after overview completed.
+                    // Runs synchronously after overview task has already returned with non-null capacity.
                     nowRef.set(Instant.parse("2027-01-01T00:00:00Z"));
                     return daily;
                 });
 
-        CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym, false);
+        // Synchronous inline executor runs overview completely to completion before starting daily usage.
+        ExecutorService synchronousExecutor = new AbstractExecutorService() {
+            private boolean shutdown;
+            @Override public void execute(Runnable command) { command.run(); }
+            @Override public void shutdown() { shutdown = true; }
+            @Override public List<Runnable> shutdownNow() { shutdown = true; return List.of(); }
+            @Override public boolean isShutdown() { return shutdown; }
+            @Override public boolean isTerminated() { return shutdown; }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+        };
 
-        assertThat(result.overview().isPoolCapacityAvailable()).isFalse();
-        assertThat(result.overview().getTotalPoolCapacity()).isNull();
-        assertThat(result.overview().getDataSource()).isEqualTo(UsageDataSource.API);
-        assertThat(result.dailyUsageReport()).isSameAs(daily);
-        verifyNoInteractions(databaseRepository);
+        service.executorServiceOverride = synchronousExecutor;
+        try {
+            CopilotUsageService.OrgCreditPoolPageData result = service.getOrgCreditPoolPageData(ym, false);
+
+            assertThat(result.overview().isPoolCapacityAvailable()).isFalse();
+            assertThat(result.overview().getTotalPoolCapacity()).isNull();
+            assertThat(result.overview().getDataSource()).isEqualTo(UsageDataSource.API);
+            assertThat(result.dailyUsageReport()).isSameAs(daily);
+            verifyNoInteractions(databaseRepository);
+        } finally {
+            service.executorServiceOverride = null;
+        }
     }
 
     @Test

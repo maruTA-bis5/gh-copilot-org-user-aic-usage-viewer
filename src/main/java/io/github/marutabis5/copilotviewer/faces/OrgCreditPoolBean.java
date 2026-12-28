@@ -48,6 +48,7 @@ public class OrgCreditPoolBean implements Serializable {
     private OrgCreditPoolOverview creditPool;
     private MonthlyUsageReport dailyUsageReport;
     private String chartErrorMessage;
+    private boolean chartRefreshFailed;
     private boolean error;
     private String chartSeries = SERIES_ORG_WIDE;
     private String chartMode = MODE_PER_DAY;
@@ -59,6 +60,7 @@ public class OrgCreditPoolBean implements Serializable {
     /** Initializes default view state. */
     @PostConstruct
     public void init() {
+        chartRefreshFailed = false;
         error = false;
     }
 
@@ -107,14 +109,16 @@ public class OrgCreditPoolBean implements Serializable {
     }
 
     /**
-     * {@code true} only when a past-month overview served from the database cache
-     * is currently displayed.
+     * {@code true} only when a past-month page is currently displayed and either
+     * the overview or daily chart is served from the database cache, or the most
+     * recent forced refresh failed to reload the daily chart.
      */
     public boolean isCanRefetch() {
         return creditPool != null
                 && (creditPool.getDataSource() == UsageDataSource.DATABASE
                         || (dailyUsageReport != null
-                                && dailyUsageReport.getDataSource() == UsageDataSource.DATABASE))
+                                && dailyUsageReport.getDataSource() == UsageDataSource.DATABASE)
+                        || chartRefreshFailed)
                 && !creditPool.getYearMonth().equals(currentUtcMonth());
     }
 
@@ -249,6 +253,7 @@ public class OrgCreditPoolBean implements Serializable {
             creditPool = null;
             dailyUsageReport = null;
             chartErrorMessage = null;
+            chartRefreshFailed = false;
         }
         error = false;
 
@@ -258,12 +263,15 @@ public class OrgCreditPoolBean implements Serializable {
             creditPool = pageData.overview();
             if (pageData.dailyUsageReport() != null) {
                 dailyUsageReport = pageData.dailyUsageReport();
+                chartRefreshFailed = false;
             } else if (forceRefresh
                     && previousDailyReport != null
                     && previousDailyReport.getYearMonth().equals(targetYearMonth)) {
                 dailyUsageReport = previousDailyReport;
+                chartRefreshFailed = true;
             } else {
                 dailyUsageReport = null;
+                chartRefreshFailed = forceRefresh;
             }
             if (pageData.isChartUnavailable()) {
                 String detail = (pageData.chartErrorDetail() != null

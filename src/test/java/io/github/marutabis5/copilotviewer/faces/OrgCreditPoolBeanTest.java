@@ -306,6 +306,59 @@ class OrgCreditPoolBeanTest {
     }
 
     @Test
+    void forceRefreshPartialFailureWithApiDailyReportKeepsRefetchableUntilRefreshSucceeds() {
+        YearMonth pastMonth = CURRENT_MONTH.minusMonths(1);
+        OrgCreditPoolOverview dbOverview = overview(pastMonth, null, null, false, UsageDataSource.DATABASE);
+        OrgCreditPoolOverview refreshedOverview = overview(pastMonth, null, BigDecimal.TEN, true, UsageDataSource.API);
+        MonthlyUsageReport apiDaily = new MonthlyUsageReport(
+                "test-org", "", pastMonth,
+                List.of(new DailyUsage(pastMonth.atDay(1), List.of(
+                        new UsageItem("Copilot", "AI Credits", "gpt-4o", "credits", 8, 0, 8, 0.8)))),
+                Instant.EPOCH, pastMonth.atEndOfMonth(),
+                null, false, null, null, false, false, false, UsageDataSource.API);
+        MonthlyUsageReport refreshedDaily = new MonthlyUsageReport(
+                "test-org", "", pastMonth,
+                List.of(new DailyUsage(pastMonth.atDay(2), List.of(
+                        new UsageItem("Copilot", "AI Credits", "gpt-4.1", "credits", 15, 0, 15, 1.5)))),
+                Instant.parse("2026-08-01T12:00:00Z"), pastMonth.atEndOfMonth(),
+                null, false, null, null, false, false, false, UsageDataSource.API);
+
+        CopilotUsageService usageService = mock(CopilotUsageService.class);
+        when(usageService.getOrgCreditPoolPageData(pastMonth, false))
+                .thenReturn(pageData(dbOverview, apiDaily));
+        when(usageService.getOrgCreditPoolPageData(pastMonth, true))
+                .thenReturn(new CopilotUsageService.OrgCreditPoolPageData(
+                        refreshedOverview, null, "GitHub API Error (HTTP 503): Unavailable"))
+                .thenReturn(pageData(refreshedOverview, refreshedDaily));
+
+        OrgCreditPoolBean bean = beanWithFixedToday();
+        bean.usageService = usageService;
+        bean.setYearMonth(pastMonth);
+        bean.restoreFromParams();
+
+        FacesContext facesContext = mock(FacesContext.class);
+        try (var context = mockStatic(FacesContext.class)) {
+            context.when(FacesContext::getCurrentInstance).thenReturn(facesContext);
+            bean.forceRefresh();
+        }
+
+        assertThat(bean.getCreditPool()).isSameAs(refreshedOverview);
+        assertThat(bean.getDataSourceDisplay()).isEqualTo("GitHub API");
+        assertThat(bean.isCanRefetch()).isTrue();
+        assertThat(bean.isChartDataAvailable()).isTrue();
+        assertThat(bean.isChartUnavailable()).isTrue();
+        assertThat(bean.getUsageChartJson()).contains("8.00");
+
+        bean.forceRefresh();
+
+        assertThat(bean.isCanRefetch()).isFalse();
+        assertThat(bean.isChartDataAvailable()).isTrue();
+        assertThat(bean.isChartUnavailable()).isFalse();
+        assertThat(bean.getChartErrorMessage()).isNull();
+        assertThat(bean.getUsageChartJson()).contains("15.00").doesNotContain("8.00");
+    }
+
+    @Test
     void chartControls_defaultAndNormalizeInvalidValues() {
         OrgCreditPoolBean bean = beanWithFixedToday();
 
