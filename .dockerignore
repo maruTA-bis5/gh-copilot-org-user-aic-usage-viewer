@@ -1,0 +1,11 @@
+target/
+.env
+.env.*
+!.env.example
+.mvn/
+.project
+.classpath
+.settings/
+.idea/
+.vscode/
+*.iml

@@ -4,6 +4,7 @@ import io.github.marutabis5.copilotviewer.domain.model.CopilotBillingInfo;
 import io.github.marutabis5.copilotviewer.domain.model.DailyUsage;
 import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.domain.model.UsageItem;
 import io.github.marutabis5.copilotviewer.domain.repository.UsageRepository;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.AiCreditUsageResponse;
@@ -140,6 +141,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
                                                  String reportLogin,
                                                  YearMonth yearMonth,
                                                  boolean includeUserBudget) {
+        Instant fetchedAt = Instant.now(clock);
         DailyFetchWindow window = resolveFetchWindow(yearMonth);
 
         return executeWithExecutor(executor -> {
@@ -194,14 +196,15 @@ public class GitHubApiUsageRepository implements UsageRepository {
             }
 
             dailyUsages.sort(Comparator.comparing(DailyUsage::getDate));
-            return new MonthlyUsageReport(org, reportLogin, yearMonth, dailyUsages, Instant.now(clock),
+            return new MonthlyUsageReport(org, reportLogin, yearMonth, dailyUsages, fetchedAt,
                     window.lastDay(),
                     null, false,
                     budgetResult.capacityCredits(),
                     budgetResult.consumedCredits(),
                     budgetResult.universalBudget(),
                     budgetResult.unavailable(),
-                    budgetResult.preventFurtherUsage());
+                    budgetResult.preventFurtherUsage(),
+                    UsageDataSource.API);
         });
     }
 
@@ -363,6 +366,7 @@ public class GitHubApiUsageRepository implements UsageRepository {
 
     @Override
     public OrgCreditPoolOverview findOrgCreditPoolUsage(String org, YearMonth yearMonth) {
+        Instant fetchedAt = Instant.now(clock);
         AiCreditUsageResponse response;
         try {
             response = self.fetchMonthWithRetry(
@@ -405,7 +409,8 @@ public class GitHubApiUsageRepository implements UsageRepository {
                         .map(GitHubApiUsageRepository::toAiCreditAmount)
                         .orElse(null),
                 orgBudget.map(BudgetDto::isPreventFurtherUsage).orElse(false),
-                Instant.now());
+                fetchedAt,
+                UsageDataSource.API);
     }
 
     @Override

@@ -6,7 +6,6 @@ import java.math.RoundingMode;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -36,99 +35,11 @@ public final class MonthlyUsageReport implements Serializable {
     private final boolean preventFurtherUserBudgetUsage;
     private final BigDecimal remainingUserBudgetCredits;
     private final BigDecimal userBudgetUsageRatePercent;
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt, null);
-    }
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt,
-                              BigDecimal includedCredits) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt, includedCredits, false);
-    }
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt,
-                              BigDecimal includedCredits,
-                              boolean includedCreditsUnavailable) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt, includedCredits,
-                includedCreditsUnavailable, null);
-    }
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt,
-                              BigDecimal includedCredits,
-                              boolean includedCreditsUnavailable,
-                              BigDecimal userBudgetCapacityCredits) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt, includedCredits,
-                includedCreditsUnavailable, userBudgetCapacityCredits, null, false, false, false);
-    }
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt,
-                              BigDecimal includedCredits,
-                              boolean includedCreditsUnavailable,
-                              BigDecimal userBudgetCapacityCredits,
-                              BigDecimal userBudgetConsumedCredits,
-                              boolean universalBudget) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt, includedCredits,
-                includedCreditsUnavailable, userBudgetCapacityCredits,
-                userBudgetConsumedCredits, universalBudget, false);
-    }
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt,
-                              BigDecimal includedCredits,
-                              boolean includedCreditsUnavailable,
-                              BigDecimal userBudgetCapacityCredits,
-                              BigDecimal userBudgetConsumedCredits,
-                              boolean universalBudget,
-                              boolean userBudgetLookupUnavailable) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt, includedCredits,
-                includedCreditsUnavailable, userBudgetCapacityCredits,
-                userBudgetConsumedCredits, universalBudget, userBudgetLookupUnavailable, false);
-    }
-
-    public MonthlyUsageReport(String org,
-                              String login,
-                              YearMonth yearMonth,
-                              List<DailyUsage> dailyUsages,
-                              Instant fetchedAt,
-                              BigDecimal includedCredits,
-                              boolean includedCreditsUnavailable,
-                              BigDecimal userBudgetCapacityCredits,
-                              BigDecimal userBudgetConsumedCredits,
-                              boolean universalBudget,
-                              boolean userBudgetLookupUnavailable,
-                              boolean preventFurtherUserBudgetUsage) {
-        this(org, login, yearMonth, dailyUsages, fetchedAt,
-                defaultCoverageEndDate(yearMonth, fetchedAt),
-                includedCredits, includedCreditsUnavailable,
-                userBudgetCapacityCredits, userBudgetConsumedCredits,
-                universalBudget, userBudgetLookupUnavailable, preventFurtherUserBudgetUsage);
-    }
+    private final UsageDataSource dataSource;
 
     /**
-     * Creates a report with an explicit inclusive daily-fetch cutoff date.
+     * Creates a report with an explicit inclusive daily-fetch cutoff date and
+     * data-source provenance.
      *
      * @param org                           GitHub organisation name
      * @param login                         GitHub user login (empty string for org-wide reports)
@@ -143,6 +54,7 @@ public final class MonthlyUsageReport implements Serializable {
      * @param universalBudget               whether the applicable budget is universal
      * @param userBudgetLookupUnavailable   whether the applicable budget lookup failed
      * @param preventFurtherUserBudgetUsage whether the budget blocks further usage when exhausted
+     * @param dataSource                    provenance of the returned data
      */
     public MonthlyUsageReport(String org,
                               String login,
@@ -156,7 +68,8 @@ public final class MonthlyUsageReport implements Serializable {
                               BigDecimal userBudgetConsumedCredits,
                               boolean universalBudget,
                               boolean userBudgetLookupUnavailable,
-                              boolean preventFurtherUserBudgetUsage) {
+                              boolean preventFurtherUserBudgetUsage,
+                              UsageDataSource dataSource) {
         if (includedCreditsUnavailable && includedCredits != null) {
             throw new IllegalArgumentException("Unavailable included credits must not have a value");
         }
@@ -174,6 +87,7 @@ public final class MonthlyUsageReport implements Serializable {
         this.universalBudget = universalBudget;
         this.userBudgetLookupUnavailable = userBudgetLookupUnavailable;
         this.preventFurtherUserBudgetUsage = preventFurtherUserBudgetUsage;
+        this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         if (userBudgetCapacityCredits == null) {
             this.remainingUserBudgetCredits = null;
             this.userBudgetUsageRatePercent = null;
@@ -195,6 +109,7 @@ public final class MonthlyUsageReport implements Serializable {
     public YearMonth getYearMonth() { return yearMonth; }
     public List<DailyUsage> getDailyUsages() { return dailyUsages; }
     public Instant getFetchedAt() { return fetchedAt; }
+    public UsageDataSource getDataSource() { return dataSource; }
 
     /**
      * Inclusive end date covered by the daily fetch for this report.
@@ -204,15 +119,6 @@ public final class MonthlyUsageReport implements Serializable {
      * @return inclusive coverage end date; never {@code null}
      */
     public LocalDate getCoverageEndDate() { return coverageEndDate; }
-
-    private static LocalDate defaultCoverageEndDate(YearMonth yearMonth, Instant fetchedAt) {
-        Objects.requireNonNull(yearMonth, "yearMonth must not be null");
-        Objects.requireNonNull(fetchedAt, "fetchedAt must not be null");
-        LocalDate fetchedDateUtc = LocalDate.ofInstant(fetchedAt, ZoneOffset.UTC);
-        return yearMonth.equals(YearMonth.from(fetchedDateUtc))
-                ? fetchedDateUtc
-                : yearMonth.atEndOfMonth();
-    }
 
     /** Allocated credits for the current month, or null when not calculated. */
     public BigDecimal getIncludedCredits() { return includedCredits; }
@@ -293,6 +199,7 @@ public final class MonthlyUsageReport implements Serializable {
                 && universalBudget == that.universalBudget
                 && userBudgetLookupUnavailable == that.userBudgetLookupUnavailable
                 && preventFurtherUserBudgetUsage == that.preventFurtherUserBudgetUsage
+                && dataSource == that.dataSource
                 && Objects.equals(dailyUsages, that.dailyUsages);
     }
 
@@ -300,12 +207,12 @@ public final class MonthlyUsageReport implements Serializable {
     public int hashCode() {
         return Objects.hash(org, login, yearMonth, coverageEndDate, userBudgetCapacityCredits,
                 userBudgetConsumedCredits, universalBudget, userBudgetLookupUnavailable,
-                preventFurtherUserBudgetUsage);
+                preventFurtherUserBudgetUsage, dataSource);
     }
 
     @Override
     public String toString() {
-        return "MonthlyUsageReport{org='%s', login='%s', yearMonth=%s, days=%d, totalGrossQuantity=%.4f}"
-                .formatted(org, login, yearMonth, dailyUsages.size(), getTotalGrossQuantity());
+        return "MonthlyUsageReport{org='%s', login='%s', yearMonth=%s, days=%d, totalGrossQuantity=%.4f, dataSource=%s}"
+                .formatted(org, login, yearMonth, dailyUsages.size(), getTotalGrossQuantity(), dataSource);
     }
 }

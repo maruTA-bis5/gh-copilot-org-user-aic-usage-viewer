@@ -10,10 +10,10 @@ import java.util.Optional;
 /**
  * Port for fetching/storing per-user Copilot AI credit usage data.
  *
- * <p>For the MVP, only {@link io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository}
- * is used (real-time GitHub API). A future
- * {@link io.github.marutabis5.copilotviewer.infrastructure.sqlite.SqliteUsageRepository}
- * will be wired in for past months (read-through cache).</p>
+ * <p>{@link io.github.marutabis5.copilotviewer.infrastructure.github.GitHubApiUsageRepository}
+ * serves real-time GitHub API data for the current UTC month, while
+ * {@link io.github.marutabis5.copilotviewer.infrastructure.database.DatabaseUsageRepository}
+ * provides a PostgreSQL read-through cache for past months.</p>
  */
 public interface UsageRepository {
 

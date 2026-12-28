@@ -1,6 +1,7 @@
 package io.github.marutabis5.copilotviewer.faces;
 
 import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.faces.chart.UsageTrendChartJsonBuilder;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
 import io.github.marutabis5.copilotviewer.service.GitHubApiException;
@@ -66,19 +67,34 @@ public class UsageBean implements Serializable {
             return;
         }
 
-        loadReport();
+        loadReport(login, yearMonth, false);
+    }
+
+    /**
+     * Re-fetches the currently displayed past-month cached report directly from
+     * the GitHub API and overwrites the database cache without redirecting.
+     */
+    public void forceRefresh() {
+        if (!isCanRefetch()) {
+            return;
+        }
+        loadReport(report.getLogin(), report.getYearMonth(), true);
     }
 
     // =========================================================================
     // Private helpers
     // =========================================================================
 
-    private void loadReport() {
+    private void loadReport(String targetLogin, YearMonth targetYearMonth, boolean forceRefresh) {
         FacesContext ctx = FacesContext.getCurrentInstance();
-        report = null;
+        if (!forceRefresh) {
+            report = null;
+        }
 
         try {
-            report = usageService.findUsage(login, yearMonth.toString());
+            MonthlyUsageReport loaded = usageService.findUsage(
+                    targetLogin, targetYearMonth.toString(), forceRefresh);
+            report = loaded;
             if (report.isIncludedCreditsUnavailable()) {
                 ctx.addMessage(null, new FacesMessage(
                         FacesMessage.SEVERITY_WARN,
@@ -93,13 +109,13 @@ public class UsageBean implements Serializable {
                     e.getMessage()));
         } catch (GitHubApiException e) {
             LOG.warnf("GitHub API error for user=%s month=%s: HTTP %d – %s",
-                    login, yearMonth, e.getHttpStatus(), e.getSummary());
+                    targetLogin, targetYearMonth, e.getHttpStatus(), e.getSummary());
             ctx.addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_ERROR,
                     "GitHub API Error (HTTP %d)".formatted(e.getHttpStatus()),
                     e.getSummary()));
         } catch (Exception e) {
-            LOG.errorf(e, "Unexpected error for user=%s month=%s", login, yearMonth);
+            LOG.errorf(e, "Unexpected error for user=%s month=%s", targetLogin, targetYearMonth);
             ctx.addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_FATAL,
                     "Unexpected error",
@@ -115,6 +131,22 @@ public class UsageBean implements Serializable {
     public String getFetchedAtDisplay() {
         if (report == null) return "";
         return UTC_FORMATTER.format(report.getFetchedAt());
+    }
+
+    /** Human-readable data source label for display in the UI. */
+    public String getDataSourceDisplay() {
+        if (report == null) return "";
+        return report.getDataSource() == UsageDataSource.DATABASE ? "Database" : "GitHub API";
+    }
+
+    /**
+     * {@code true} only when a past-month report served from the database cache
+     * is currently displayed.
+     */
+    public boolean isCanRefetch() {
+        return report != null
+                && report.getDataSource() == UsageDataSource.DATABASE
+                && !isCurrentMonth();
     }
 
     /** {@code true} when a successful search returned zero usage items. */

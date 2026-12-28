@@ -1,5 +1,6 @@
 package io.github.marutabis5.copilotviewer.infrastructure.github;
 
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.AiCreditUsageResponse;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.BudgetDto;
 import io.github.marutabis5.copilotviewer.infrastructure.github.dto.BudgetsResponse;
@@ -200,8 +201,51 @@ class GitHubApiUsageRepositoryTest {
 
         var report = repository.findByOrgAndUserAndMonth("org", "carol", feb2025);
 
+        assertThat(report.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(report.getDailyUsages()).hasSize(1);
         assertThat(report.getDailyUsages().get(0).getDate().getDayOfMonth()).isEqualTo(14);
+    }
+
+    @Test
+    void findByOrgAndUserAndMonth_capturesFetchedAtBeforeApiCallsComplete() {
+        YearMonth feb2025 = YearMonth.of(2025, 2);
+        Instant before = Instant.now();
+        AtomicReference<Instant> firstCallEnteredAt = new AtomicReference<>();
+        when(billingClient.getAiCreditUsage(eq("org"), eq(2025), eq(2), anyInt(), eq("alice")))
+                .thenAnswer(inv -> {
+                    int day = inv.getArgument(3);
+                    if (day == 1) {
+                        Thread.sleep(10);
+                        firstCallEnteredAt.set(Instant.now());
+                    }
+                    return new AiCreditUsageResponse();
+                });
+
+        var report = repository.findByOrgAndUserAndMonth("org", "alice", feb2025);
+
+        assertThat(firstCallEnteredAt.get()).isNotNull();
+        assertThat(report.getFetchedAt()).isAfterOrEqualTo(before);
+        assertThat(report.getFetchedAt()).isBefore(firstCallEnteredAt.get());
+    }
+
+    @Test
+    void findOrgCreditPoolUsage_capturesFetchedAtBeforeApiCallsComplete() {
+        Instant before = Instant.now();
+        AtomicReference<Instant> firstCallEnteredAt = new AtomicReference<>();
+        when(billingClient.getAiCreditUsage("org", 2026, 9, null))
+                .thenAnswer(inv -> {
+                    Thread.sleep(10);
+                    firstCallEnteredAt.set(Instant.now());
+                    return buildResponse(12, 6.0);
+                });
+        when(billingClient.getBudgets("org", 100, 1, null, null))
+                .thenReturn(buildBudgetsResponse(matchingBudget(10, true)));
+
+        var result = repository.findOrgCreditPoolUsage("org", YearMonth.of(2026, 9));
+
+        assertThat(firstCallEnteredAt.get()).isNotNull();
+        assertThat(result.getFetchedAt()).isAfterOrEqualTo(before);
+        assertThat(result.getFetchedAt()).isBefore(firstCallEnteredAt.get());
     }
 
     @Test
@@ -217,6 +261,7 @@ class GitHubApiUsageRepositoryTest {
 
         var report = repository.findOrgDailyUsage("org", feb2025);
 
+        assertThat(report.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(report.getDailyUsages()).hasSize(1);
         assertThat(report.getDailyUsages().get(0).getDate().getDayOfMonth()).isEqualTo(14);
         assertThat(report.getLogin()).isEmpty();
@@ -241,8 +286,9 @@ class GitHubApiUsageRepositoryTest {
     }
 
     @Test
-    void findOrgDailyUsage_preservesFetchWindowCutoffWhenUtcDateRollsOverMidFetch() {
-        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-03T23:59:59Z"));
+    void findOrgDailyUsage_preservesFetchWindowCutoffAndStartFetchedAtWhenUtcDateRollsOverMidFetch() {
+        Instant startedAt = Instant.parse("2026-12-03T23:59:59Z");
+        AtomicReference<Instant> nowRef = new AtomicReference<>(startedAt);
         repository.clock = mutableUtcClock(nowRef);
         repository.maxConcurrencyConfig = Optional.of("1");
         repository.initConcurrency();
@@ -260,8 +306,8 @@ class GitHubApiUsageRepositoryTest {
 
         assertThat(report.getDailyUsages()).hasSize(3);
         assertThat(report.getCoverageEndDate()).isEqualTo(LocalDate.of(2026, 12, 3));
-        assertThat(LocalDate.ofInstant(report.getFetchedAt(), ZoneOffset.UTC))
-                .isEqualTo(LocalDate.of(2026, 12, 4));
+        assertThat(report.getFetchedAt()).isEqualTo(startedAt);
+        assertThat(report.getDataSource()).isEqualTo(UsageDataSource.API);
     }
 
     @Test
@@ -417,6 +463,7 @@ class GitHubApiUsageRepositoryTest {
 
         var result = repository.findOrgCreditPoolUsage("org", YearMonth.of(2026, 9));
 
+        assertThat(result.getDataSource()).isEqualTo(UsageDataSource.API);
         assertThat(result.isPoolCapacityAvailable()).isFalse();
         assertThat(result.getTotalPoolCapacity()).isNull();
         assertThat(result.getRemainingPool()).isNull();

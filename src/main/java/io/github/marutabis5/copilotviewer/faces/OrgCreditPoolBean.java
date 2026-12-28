@@ -2,6 +2,7 @@ package io.github.marutabis5.copilotviewer.faces;
 
 import io.github.marutabis5.copilotviewer.domain.model.OrgCreditPoolOverview;
 import io.github.marutabis5.copilotviewer.domain.model.MonthlyUsageReport;
+import io.github.marutabis5.copilotviewer.domain.model.UsageDataSource;
 import io.github.marutabis5.copilotviewer.faces.chart.UsageTrendChartJsonBuilder;
 import io.github.marutabis5.copilotviewer.service.CopilotUsageService;
 import io.github.marutabis5.copilotviewer.service.GitHubApiException;
@@ -47,6 +48,7 @@ public class OrgCreditPoolBean implements Serializable {
     private OrgCreditPoolOverview creditPool;
     private MonthlyUsageReport dailyUsageReport;
     private String chartErrorMessage;
+    private boolean chartRefreshFailed;
     private boolean error;
     private String chartSeries = SERIES_ORG_WIDE;
     private String chartMode = MODE_PER_DAY;
@@ -58,6 +60,7 @@ public class OrgCreditPoolBean implements Serializable {
     /** Initializes default view state. */
     @PostConstruct
     public void init() {
+        chartRefreshFailed = false;
         error = false;
     }
 
@@ -70,12 +73,23 @@ public class OrgCreditPoolBean implements Serializable {
         if (yearMonth == null) {
             yearMonth = currentUtcMonth();
         }
-        loadOverview();
+        loadOverview(yearMonth, false);
     }
 
     /** Triggered by the Search/Refresh button — redirects to bookmarkable URL. */
     public String search() {
         return "org-credit-pool?faces-redirect=true&includeViewParams=true";
+    }
+
+    /**
+     * Re-fetches the currently displayed past-month cached overview directly from
+     * the GitHub API and overwrites the database cache without redirecting.
+     */
+    public void forceRefresh() {
+        if (!isCanRefetch()) {
+            return;
+        }
+        loadOverview(creditPool.getYearMonth(), true);
     }
 
     // =========================================================================
@@ -86,6 +100,38 @@ public class OrgCreditPoolBean implements Serializable {
     public String getFetchedAtDisplay() {
         if (creditPool == null) return "";
         return UTC_FORMATTER.format(creditPool.getFetchedAt());
+    }
+
+    /** Human-readable data source label for display in the UI. */
+    public String getDataSourceDisplay() {
+        if (creditPool == null) return "";
+        return creditPool.getDataSource() == UsageDataSource.DATABASE ? "Database" : "GitHub API";
+    }
+
+    /** Formatted fetch time for the usage trend chart (UTC). */
+    public String getChartFetchedAtDisplay() {
+        if (dailyUsageReport == null) return "";
+        return UTC_FORMATTER.format(dailyUsageReport.getFetchedAt());
+    }
+
+    /** Human-readable data source label for the usage trend chart. */
+    public String getChartDataSourceDisplay() {
+        if (dailyUsageReport == null) return "";
+        return dailyUsageReport.getDataSource() == UsageDataSource.DATABASE ? "Database" : "GitHub API";
+    }
+
+    /**
+     * {@code true} only when a past-month page is currently displayed and either
+     * the overview or daily chart is served from the database cache, or the most
+     * recent forced refresh failed to reload the daily chart.
+     */
+    public boolean isCanRefetch() {
+        return creditPool != null
+                && (creditPool.getDataSource() == UsageDataSource.DATABASE
+                        || (dailyUsageReport != null
+                                && dailyUsageReport.getDataSource() == UsageDataSource.DATABASE)
+                        || chartRefreshFailed)
+                && !creditPool.getYearMonth().equals(currentUtcMonth());
     }
 
     /** {@code true} when the overview was fetched successfully. */
@@ -122,9 +168,14 @@ public class OrgCreditPoolBean implements Serializable {
         return error;
     }
 
-    /** {@code true} when the overview loaded successfully but the usage trend chart fetch failed. */
+    /** {@code true} when the overview loaded successfully but the latest usage trend chart fetch failed. */
     public boolean isChartUnavailable() {
-        return creditPool != null && dailyUsageReport == null;
+        return creditPool != null && (dailyUsageReport == null || chartErrorMessage != null);
+    }
+
+    /** {@code true} when chart data is available to render (including a retained chart after a partial refresh failure). */
+    public boolean isChartDataAvailable() {
+        return creditPool != null && dailyUsageReport != null;
     }
 
     /**
@@ -208,17 +259,32 @@ public class OrgCreditPoolBean implements Serializable {
     // Private helpers
     // =========================================================================
 
-    private void loadOverview() {
-        creditPool = null;
-        dailyUsageReport = null;
-        chartErrorMessage = null;
+    private void loadOverview(YearMonth targetYearMonth, boolean forceRefresh) {
+        MonthlyUsageReport previousDailyReport = forceRefresh ? dailyUsageReport : null;
+        if (!forceRefresh) {
+            creditPool = null;
+            dailyUsageReport = null;
+            chartErrorMessage = null;
+            chartRefreshFailed = false;
+        }
         error = false;
 
         try {
             CopilotUsageService.OrgCreditPoolPageData pageData =
-                    usageService.getOrgCreditPoolPageData(yearMonth);
+                    usageService.getOrgCreditPoolPageData(targetYearMonth, forceRefresh);
             creditPool = pageData.overview();
-            dailyUsageReport = pageData.dailyUsageReport();
+            if (pageData.dailyUsageReport() != null) {
+                dailyUsageReport = pageData.dailyUsageReport();
+                chartRefreshFailed = false;
+            } else if (forceRefresh
+                    && previousDailyReport != null
+                    && previousDailyReport.getYearMonth().equals(targetYearMonth)) {
+                dailyUsageReport = previousDailyReport;
+                chartRefreshFailed = true;
+            } else {
+                dailyUsageReport = null;
+                chartRefreshFailed = forceRefresh;
+            }
             if (pageData.isChartUnavailable()) {
                 String detail = (pageData.chartErrorDetail() != null
                         && !pageData.chartErrorDetail().isBlank())
@@ -229,6 +295,8 @@ public class OrgCreditPoolBean implements Serializable {
                         FacesMessage.SEVERITY_WARN,
                         "Usage trend chart unavailable",
                         detail));
+            } else {
+                chartErrorMessage = null;
             }
         } catch (ValidationException e) {
             error = true;
@@ -239,14 +307,14 @@ public class OrgCreditPoolBean implements Serializable {
         } catch (GitHubApiException e) {
             error = true;
             LOG.warnf("GitHub API error for org credit pool month=%s: HTTP %d – %s",
-                    yearMonth, e.getHttpStatus(), e.getSummary());
+                    targetYearMonth, e.getHttpStatus(), e.getSummary());
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_ERROR,
                     "GitHub API Error (HTTP %d)".formatted(e.getHttpStatus()),
                     e.getSummary()));
         } catch (Exception e) {
             error = true;
-            LOG.errorf(e, "Unexpected error fetching org credit pool for month=%s", yearMonth);
+            LOG.errorf(e, "Unexpected error fetching org credit pool for month=%s", targetYearMonth);
             FacesContext.getCurrentInstance().addMessage(null, new FacesMessage(
                     FacesMessage.SEVERITY_FATAL,
                     "Unexpected error",

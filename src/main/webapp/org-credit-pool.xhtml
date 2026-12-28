@@ -7,7 +7,7 @@
 <f:view>
     <f:metadata>
         <f:viewParam name="yearMonth" value="#{orgCreditPoolBean.yearMonth}" converter="yearMonthConverter" />
-        <f:viewAction action="#{orgCreditPoolBean.restoreFromParams}" />
+        <f:viewAction action="#{orgCreditPoolBean.restoreFromParams}" onPostback="false" />
     </f:metadata>
 <h:head>
     <meta charset="UTF-8" />
@@ -55,7 +55,11 @@
             </h:form>
 
             <!-- Result area (AJAX-updated) -->
-            <p:outputPanel id="resultPanel">
+            <h:form id="resultForm">
+                <p:ajaxExceptionHandler type="jakarta.faces.application.ViewExpiredException"
+                                        onexception="window.location.assign(window.location.href);" />
+                <p:blockUI block="resultPanel" widgetVar="orgRefetchBlockUi" />
+                <p:outputPanel id="resultPanel">
 
                 <!-- No data -->
                 <p:panel rendered="#{orgCreditPoolBean.noData and not facesContext.validationFailed}"
@@ -169,55 +173,66 @@
                             </div>
                         </ui:fragment>
 
-                        <div class="fetch-time">
-                            Fetched at: #{orgCreditPoolBean.fetchedAtDisplay}
+                        <div class="fetch-meta">
+                            <span>Source: #{orgCreditPoolBean.dataSourceDisplay} | Fetched at: #{orgCreditPoolBean.fetchedAtDisplay}</span>
+                            <p:commandButton id="refetchButton"
+                                             value="Re-fetch from API"
+                                             icon="pi pi-refresh"
+                                             action="#{orgCreditPoolBean.forceRefresh}"
+                                             process="@this"
+                                             update=":searchForm:messages resultPanel"
+                                             onstart="PF('orgRefetchBlockUi').show();"
+                                             oncomplete="PF('orgRefetchBlockUi').hide();"
+                                             rendered="#{orgCreditPoolBean.canRefetch}"
+                                             styleClass="ui-button-outlined ui-button-sm" />
                         </div>
 
                     </p:panel>
 
-                    <h:form id="orgChartForm">
-                        <p:ajaxExceptionHandler type="jakarta.faces.application.ViewExpiredException"
-                                                onexception="window.location.assign(window.location.href);" />
-                        <p:panel header="Usage Trend" style="margin-top:1.5rem;">
-                            <p:outputPanel id="orgChartPanel">
-                                <ui:fragment rendered="#{orgCreditPoolBean.chartUnavailable}">
-                                    <p:outputLabel value="Usage trend chart is unavailable. #{orgCreditPoolBean.chartErrorMessage}"
-                                                   style="color:#6c757d;" />
-                                </ui:fragment>
+                    <p:panel header="Usage Trend" style="margin-top:1.5rem;">
+                        <p:outputPanel id="orgChartPanel">
+                            <ui:fragment rendered="#{orgCreditPoolBean.chartUnavailable}">
+                                <p:outputLabel value="#{orgCreditPoolBean.chartDataAvailable ? 'Usage trend chart could not be refreshed; showing previously loaded chart. ' : 'Usage trend chart is unavailable. '}#{orgCreditPoolBean.chartErrorMessage}"
+                                               style="color:#6c757d;" />
+                            </ui:fragment>
 
-                                <ui:fragment rendered="#{not orgCreditPoolBean.chartUnavailable}">
-                                    <div class="chart-controls">
-                                        <div class="chart-control-group">
-                                            <p:outputLabel for="chartSeries" value="Group by:" />
-                                            <p:selectOneButton id="chartSeries" value="#{orgCreditPoolBean.chartSeries}" unselectable="false">
-                                                <f:selectItem itemLabel="Org-wide" itemValue="org-wide" />
-                                                <f:selectItem itemLabel="Model" itemValue="model" />
-                                                <p:ajax process="@this" update="orgChartPanel" />
-                                            </p:selectOneButton>
-                                        </div>
-
-                                        <div class="chart-control-group">
-                                            <p:outputLabel for="chartMode" value="Mode:" />
-                                            <p:selectOneButton id="chartMode" value="#{orgCreditPoolBean.chartMode}" unselectable="false">
-                                                <f:selectItem itemLabel="Daily" itemValue="per-day" />
-                                                <f:selectItem itemLabel="Cumulative" itemValue="cumulative" />
-                                                <p:ajax process="@this" update="orgChartPanel" />
-                                            </p:selectOneButton>
-                                        </div>
+                            <ui:fragment rendered="#{orgCreditPoolBean.chartDataAvailable}">
+                                <div class="chart-controls">
+                                    <div class="chart-control-group">
+                                        <p:outputLabel for="chartSeries" value="Group by:" />
+                                        <p:selectOneButton id="chartSeries" value="#{orgCreditPoolBean.chartSeries}" unselectable="false">
+                                            <f:selectItem itemLabel="Org-wide" itemValue="org-wide" />
+                                            <f:selectItem itemLabel="Model" itemValue="model" />
+                                            <p:ajax process="@this" update="orgChartPanel" />
+                                        </p:selectOneButton>
                                     </div>
 
-                                    <div class="chart-container">
-                                        <p:chart id="orgUsageTrendChart"
-                                                 value="#{orgCreditPoolBean.usageChartJson}"
-                                                 extender="usageTrendChartExtender" />
+                                    <div class="chart-control-group">
+                                        <p:outputLabel for="chartMode" value="Mode:" />
+                                        <p:selectOneButton id="chartMode" value="#{orgCreditPoolBean.chartMode}" unselectable="false">
+                                            <f:selectItem itemLabel="Daily" itemValue="per-day" />
+                                            <f:selectItem itemLabel="Cumulative" itemValue="cumulative" />
+                                            <p:ajax process="@this" update="orgChartPanel" />
+                                        </p:selectOneButton>
                                     </div>
-                                </ui:fragment>
-                            </p:outputPanel>
-                        </p:panel>
-                    </h:form>
+                                </div>
+
+                                <div class="chart-container">
+                                    <p:chart id="orgUsageTrendChart"
+                                             value="#{orgCreditPoolBean.usageChartJson}"
+                                             extender="usageTrendChartExtender" />
+                                </div>
+
+                                <div class="fetch-time">
+                                    Source: #{orgCreditPoolBean.chartDataSourceDisplay} | Fetched at: #{orgCreditPoolBean.chartFetchedAtDisplay}
+                                </div>
+                            </ui:fragment>
+                        </p:outputPanel>
+                    </p:panel>
                 </ui:fragment>
 
-            </p:outputPanel>
+                </p:outputPanel>
+            </h:form>
 
         </p:panel>
 

@@ -68,6 +68,7 @@
             <h:form id="resultForm">
                 <p:ajaxExceptionHandler type="jakarta.faces.application.ViewExpiredException"
                                        onexception="window.location.assign(window.location.href);" />
+                <p:blockUI block="resultPanel" widgetVar="usageRefetchBlockUi" />
                 <p:outputPanel id="resultPanel">
 
                 <!-- No data -->
@@ -287,11 +288,23 @@
 
                         </p:dataTable>
 
-                        <div class="fetch-time">
-                            Fetched at: #{usageBean.fetchedAtDisplay}
-                        </div>
-
                     </p:panel>
+                </ui:fragment>
+
+                <ui:fragment rendered="#{usageBean.report ne null and not facesContext.validationFailed}">
+                    <div class="fetch-meta">
+                        <span>Source: #{usageBean.dataSourceDisplay} | Fetched at: #{usageBean.fetchedAtDisplay}</span>
+                        <p:commandButton id="refetchButton"
+                                         value="Re-fetch from API"
+                                         icon="pi pi-refresh"
+                                         action="#{usageBean.forceRefresh}"
+                                         process="@this"
+                                         update=":searchForm:messages resultPanel"
+                                         onstart="PF('usageRefetchBlockUi').show();"
+                                         oncomplete="PF('usageRefetchBlockUi').hide();"
+                                         rendered="#{usageBean.canRefetch}"
+                                         styleClass="ui-button-outlined ui-button-sm" />
+                    </div>
                 </ui:fragment>
 
                 </p:outputPanel>

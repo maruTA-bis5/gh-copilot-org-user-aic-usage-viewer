@@ -38,9 +38,11 @@ public final class OrgCreditPoolOverview implements Serializable {
     private final BigDecimal remainingAdditionalCredits;
     private final BigDecimal creditBudgetOverage;
     private final Instant fetchedAt;
+    private final UsageDataSource dataSource;
 
     /**
-     * Creates an overview and derives its included-pool and additional-budget metrics.
+     * Creates an overview with explicit data-source provenance and derives its
+     * included-pool and additional-budget metrics.
      *
      * @param org organization name
      * @param yearMonth month covered by the overview
@@ -53,6 +55,7 @@ public final class OrgCreditPoolOverview implements Serializable {
      *                                or {@code null} if unset
      * @param preventFurtherUsage whether usage stops when the additional budget is exhausted
      * @param fetchedAt time at which the source data was fetched
+     * @param dataSource provenance of the returned data
      * @throws NullPointerException if any reference argument except
      *         {@code totalPoolCapacity} and {@code additionalBudgetCredits} is {@code null}
      */
@@ -65,7 +68,8 @@ public final class OrgCreditPoolOverview implements Serializable {
                                  BigDecimal totalPoolCapacity,
                                  BigDecimal additionalBudgetCredits,
                                  boolean preventFurtherUsage,
-                                 Instant fetchedAt) {
+                                 Instant fetchedAt,
+                                 UsageDataSource dataSource) {
         this.org = Objects.requireNonNull(org, "org must not be null");
         this.yearMonth = Objects.requireNonNull(yearMonth, "yearMonth must not be null");
         this.totalGrossQuantity = Objects.requireNonNull(totalGrossQuantity, "totalGrossQuantity must not be null");
@@ -76,6 +80,7 @@ public final class OrgCreditPoolOverview implements Serializable {
         this.additionalBudgetCredits = additionalBudgetCredits;
         this.preventFurtherUsage = preventFurtherUsage;
         this.fetchedAt = Objects.requireNonNull(fetchedAt, "fetchedAt must not be null");
+        this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
 
         if (totalPoolCapacity == null) {
             this.remainingPool = null;
@@ -103,19 +108,6 @@ public final class OrgCreditPoolOverview implements Serializable {
         this.creditBudgetOverage = additionalBudgetCredits == null
                 ? BigDecimal.ZERO
                 : totalNetQuantity.subtract(additionalBudgetCredits).max(BigDecimal.ZERO);
-    }
-
-    /** Creates an overview with no additional-credit budget configured. */
-    public OrgCreditPoolOverview(String org,
-                                 YearMonth yearMonth,
-                                 BigDecimal totalGrossQuantity,
-                                 BigDecimal totalDiscountQuantity,
-                                 BigDecimal totalNetQuantity,
-                                 BigDecimal totalNetAmount,
-                                 BigDecimal totalPoolCapacity,
-                                 Instant fetchedAt) {
-        this(org, yearMonth, totalGrossQuantity, totalDiscountQuantity, totalNetQuantity,
-                totalNetAmount, totalPoolCapacity, null, false, fetchedAt);
     }
 
     public String getOrg() { return org; }
@@ -174,6 +166,7 @@ public final class OrgCreditPoolOverview implements Serializable {
                 && !preventFurtherUsage;
     }
     public Instant getFetchedAt() { return fetchedAt; }
+    public UsageDataSource getDataSource() { return dataSource; }
 
     @Override
     public boolean equals(Object o) {
@@ -187,23 +180,24 @@ public final class OrgCreditPoolOverview implements Serializable {
                 && Objects.equals(totalNetAmount, that.totalNetAmount)
                 && Objects.equals(totalPoolCapacity, that.totalPoolCapacity)
                 && Objects.equals(additionalBudgetCredits, that.additionalBudgetCredits)
-                && preventFurtherUsage == that.preventFurtherUsage;
+                && preventFurtherUsage == that.preventFurtherUsage
+                && dataSource == that.dataSource;
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(org, yearMonth, totalGrossQuantity, totalDiscountQuantity,
                 totalNetQuantity, totalNetAmount, totalPoolCapacity,
-                additionalBudgetCredits, preventFurtherUsage);
+                additionalBudgetCredits, preventFurtherUsage, dataSource);
     }
 
     @Override
     public String toString() {
-        return "OrgCreditPoolOverview{org='%s', yearMonth=%s, totalDiscountQuantity=%s, "
+        return ("OrgCreditPoolOverview{org='%s', yearMonth=%s, totalDiscountQuantity=%s, "
                 + "totalNetQuantity=%s, totalPoolCapacity=%s, additionalBudgetCredits=%s, "
-                + "remainingPool=%s, usageRatePercent=%s%%}"
+                + "remainingPool=%s, usageRatePercent=%s%%, dataSource=%s}")
                 .formatted(org, yearMonth, totalDiscountQuantity,
                         totalNetQuantity, totalPoolCapacity, additionalBudgetCredits,
-                        remainingPool, usageRatePercent);
+                        remainingPool, usageRatePercent, dataSource);
     }
 }

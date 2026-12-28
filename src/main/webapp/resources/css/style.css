@@ -12,3 +12,4 @@ body { font-family: sans-serif; margin: 1.5rem; background: #f8f9fa; }
 .chart-container div.ui-chart { height: 100%; width: 100%; }
 .chart-container div.ui-chart > canvas { height: 100% !important; width: 100% !important; }
 .fetch-time { font-size: 0.8rem; color: #6c757d; text-align: right; margin-top: 0.5rem; }
+.fetch-meta { display: flex; align-items: center; justify-content: flex-end; gap: 0.75rem; flex-wrap: wrap; font-size: 0.8rem; color: #6c757d; margin-top: 0.75rem; }
